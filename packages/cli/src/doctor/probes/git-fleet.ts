@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { execSync } from "node:child_process";
-import { platform } from "node:os";
+import { hostname, platform } from "node:os";
 import {
   probeGithubReachability,
   probeS3Reachability,
@@ -266,34 +266,158 @@ function pullLogPaths(home: string): string[] {
   return [...new Set(paths)];
 }
 
-function isRecentLogLine(line: string, nowMs: number): boolean {
-  const match = line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
-  if (!match) return true;
-  const ts = Date.parse(match[1]);
-  if (!Number.isFinite(ts)) return true;
-  return nowMs - ts <= 24 * 60 * 60 * 1000;
+const PULL_FAILURE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const PULL_FAILURE_RE = /(pre-push pull failed|FAIL .*pull|FAIL .*rebase|cannot pull with rebase|unstaged changes)/i;
+const PULL_SUCCESS_RE = /^\s*OK pull completed\b/;
+const PULL_ATTEMPT_RE = /^\s*PULL --rebase\b/;
+const PULL_OP_HOST_RE = /\bop=pull-(.+?)-\d{8}T\d{6}Z-\d+-[0-9a-fA-F]+\b/;
+const LOG_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))(?=\s|$)/;
+
+interface PullLogTimestamp {
+  ms: number;
+  text: string;
 }
 
-function checkVaultGitPullFailures(home: string): CheckResult {
+interface PullLogFailure {
+  index: number;
+  line: string;
+  timestamp?: PullLogTimestamp;
+  host?: string;
+}
+
+interface PullLogSuccess {
+  index: number;
+  timestamp: PullLogTimestamp;
+  host?: string;
+}
+
+function parseLogTimestamp(line: string): PullLogTimestamp | undefined {
+  const match = line.match(LOG_TIMESTAMP_RE);
+  if (!match) return undefined;
+  const ms = Date.parse(match[1]);
+  return Number.isFinite(ms) ? { ms, text: match[1] } : undefined;
+}
+
+function logBody(line: string): string {
+  return line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\s+/, "");
+}
+
+function isPullLogFailure(line: string): boolean {
+  const body = logBody(line);
+  return PULL_FAILURE_RE.test(body)
+    || /^\s*(?:FAIL|ERROR|HANDOFF)\b/.test(body)
+    || /\bMANUAL-RESOLVE-NEEDED\b/.test(body)
+    || /^\s*WARN cannot determine stopped-sha\b/.test(body);
+}
+
+function parsePullLogOpHost(line: string): string | undefined {
+  return logBody(line).match(PULL_OP_HOST_RE)?.[1];
+}
+
+function parsePullLogSuccess(line: string): { host?: string } | undefined {
+  const body = logBody(line);
+  if (!PULL_SUCCESS_RE.test(body)) return undefined;
+  return { host: body.match(PULL_OP_HOST_RE)?.[1] };
+}
+
+function shortHost(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const short = value.trim().toLowerCase().split(".")[0];
+  return short || undefined;
+}
+
+// wiki-pull.log is host-shared; success lines carry only the pull op host.
+// Recovery requires a later same-host OK pull completed with no later failure.
+function recoverySuccessFor(
+  failure: PullLogFailure,
+  failures: PullLogFailure[],
+  successes: PullLogSuccess[],
+  attemptStarts: number[],
+  localHost: string | undefined,
+): PullLogSuccess | undefined {
+  const failureTs = failure.timestamp;
+  const failureHost = shortHost(failure.host);
+  if (!failureTs || !localHost || (failureHost && failureHost !== localHost)) return undefined;
+  const later = successes.filter(s =>
+    s.index > failure.index &&
+    s.timestamp.ms > failureTs.ms &&
+    shortHost(s.host) === localHost
+  );
+  const lastSuccess = later[later.length - 1];
+  if (!lastSuccess) return undefined;
+  if (failures.some(f => f.index > lastSuccess.index)) return undefined;
+  if (attemptStarts.some(index => index > lastSuccess.index)) return undefined;
+  return lastSuccess;
+}
+
+export function checkVaultGitPullFailures(
+  home: string,
+  options: { nowMs?: number; host?: string } = {},
+): CheckResult {
   const path = pullLogPaths(home).find(p => existsSync(p));
   if (!path) {
     return check("pass", "vault_git_pull_failures", "Vault pull failures", "No wiki-pull.log found — check skipped");
   }
+  let lines: string[];
   try {
-    const lines = readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean);
-    const now = Date.now();
-    const failures = lines.filter(line =>
-      isRecentLogLine(line, now) &&
-      /(pre-push pull failed|FAIL .*pull|FAIL .*rebase|cannot pull with rebase|unstaged changes)/i.test(line)
-    );
-    if (failures.length > 0) {
-      const sample = failures.slice(-2).map(line => line.slice(0, 100)).join(" | ");
-      return check("warn", "vault_git_pull_failures", "Vault pull failures", `${failures.length} recent pull failure(s): ${sample}`);
-    }
-    return check("pass", "vault_git_pull_failures", "Vault pull failures", "No recent pull failures logged");
+    lines = readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean);
   } catch {
     return check("warn", "vault_git_pull_failures", "Vault pull failures", `Could not read ${path}`);
   }
+
+  const failures: PullLogFailure[] = [];
+  const successes: PullLogSuccess[] = [];
+  const attemptStarts: number[] = [];
+  lines.forEach((line, index) => {
+    const timestamp = parseLogTimestamp(line);
+    if (isPullLogFailure(line)) {
+      failures.push({ index, line, timestamp, host: parsePullLogOpHost(line) });
+      return;
+    }
+    if (PULL_ATTEMPT_RE.test(logBody(line))) {
+      attemptStarts.push(index);
+      return;
+    }
+    const success = parsePullLogSuccess(line);
+    if (success && timestamp && timestamp.ms <= (options.nowMs ?? Date.now())) {
+      successes.push({ index, timestamp, host: success.host });
+    }
+  });
+
+  if (failures.length === 0) {
+    return check("pass", "vault_git_pull_failures", "Vault pull failures", "No recent pull failures logged");
+  }
+
+  const now = options.nowMs ?? Date.now();
+  const localHost = shortHost(options.host ?? hostname());
+  const recentFailures = failures.filter(f =>
+    f.timestamp === undefined || now - f.timestamp.ms <= PULL_FAILURE_WINDOW_MS
+  );
+  const recovered = failures
+    .map(failure => ({ failure, success: recoverySuccessFor(failure, failures, successes, attemptStarts, localHost) }))
+    .filter((entry): entry is { failure: PullLogFailure; success: PullLogSuccess } => entry.success !== undefined);
+  const recoveredSet = new Set(recovered.map(entry => entry.failure));
+  const unresolvedRecent = recentFailures.filter(f => !recoveredSet.has(f));
+
+  if (unresolvedRecent.length > 0) {
+    const sample = unresolvedRecent.slice(-2).map(f => f.line.slice(0, 100)).join(" | ");
+    const recoveredNote = recovered.length > 0
+      ? `; ${recovered.length} other failure(s) recovered by a later successful pull`
+      : "";
+    const undatedNote = unresolvedRecent.some(f => f.timestamp === undefined)
+      ? "; undated failure(s) cannot be verified as recovered"
+      : "";
+    return check("warn", "vault_git_pull_failures", "Vault pull failures",
+      `${unresolvedRecent.length} recent pull failure(s): ${sample}${recoveredNote}${undatedNote}`);
+  }
+
+  if (recovered.length > 0) {
+    const latest = recovered[recovered.length - 1];
+    return check("info", "vault_git_pull_failures", "Vault pull failures",
+      `${recovered.length} pull failure(s) recovered by a later successful pull at ${latest.success.timestamp.text} (host ${localHost ?? "unknown"}); logs retained; last failure: ${latest.failure.line.slice(0, 100)}`);
+  }
+
+  return check("pass", "vault_git_pull_failures", "Vault pull failures", "No recent pull failures logged");
 }
 
 function checkVaultLocalGit(resolvedPath: string | undefined, mcpOnlyLeaf = false): CheckResult {

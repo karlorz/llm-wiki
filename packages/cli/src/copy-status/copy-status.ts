@@ -1,12 +1,16 @@
 /**
- * VaultCopyStatus — one interface for the three vault copies plus live drift.
+ * VaultCopyStatus — one interface for the vault copies plus live drift.
  *
- * live:     S3/MCP (HTTP MCP writes)
- * github:   sg01 wiki-snapshot HEAD
- * local_git: authoritative live-vault Git tree, including why pull skipped
+ * live:             S3/MCP (HTTP MCP writes)
+ * github:           sg01 wiki-snapshot HEAD
+ * local_git:        authoritative live-vault Git tree, including why pull skipped
+ * fetch_projection: configured fetch clone HEAD plus canonical snapshot freshness
  *
- * Callers must not collapse these planes. humanHint always names all four.
+ * Callers must not collapse these planes. humanHint names the three copy planes
+ * and live_drift; fetch_projection is added whenever a projection probe was supplied.
  */
+
+import type { SnapshotFreshnessRecord } from "../utils/live-drift.js";
 
 export type PlaneState = "ok" | "stale" | "unknown" | "blocked";
 
@@ -25,10 +29,16 @@ export interface PlaneRecord {
   detail?: string;
 }
 
+export interface FetchProjectionRecord extends SnapshotFreshnessRecord {
+  oid?: string;
+  measured_at?: string;
+}
+
 export interface CopyStatus {
   live: PlaneRecord;
   github: PlaneRecord;
   local_git: PlaneRecord;
+  fetch_projection: FetchProjectionRecord;
   live_drift: LiveDriftRecord;
   humanHint: string;
 }
@@ -54,6 +64,9 @@ export interface LiveDriftProbe {
   unknown?: boolean;
   reason_code?: LiveDriftReasonCode;
   detail?: string;
+  projectionHead?: string;
+  measuredAt?: string;
+  snapshot?: SnapshotFreshnessRecord;
 }
 
 export interface LiveProbe {
@@ -185,6 +198,25 @@ function localRecord(p: LocalGitProbe, githubOid?: string): PlaneRecord {
   return withDirty({ state: "unknown", detail: p.detail ?? "live-vault Git unmeasured" }, p);
 }
 
+// 30m cadence default when composeCopyStatus is called without a live probe.
+const DEFAULT_SNAPSHOT_THRESHOLDS = { warn_after_minutes: 75, error_after_minutes: 135 };
+
+function fetchProjectionRecord(p: LiveDriftProbe | undefined): FetchProjectionRecord {
+  const snapshot: SnapshotFreshnessRecord = p?.snapshot ?? {
+    state: "unknown",
+    ...DEFAULT_SNAPSHOT_THRESHOLDS,
+    detail: "snapshot freshness unmeasured",
+  };
+  const detail = p?.snapshot?.detail ?? p?.detail;
+  return {
+    ...snapshot,
+    state: p?.projectionHead ? snapshot.state : "unknown",
+    ...(detail ? { detail } : {}),
+    ...(p?.projectionHead ? { oid: p.projectionHead } : {}),
+    ...(p?.measuredAt ? { measured_at: p.measuredAt } : {}),
+  };
+}
+
 function liveDriftRecord(p: LiveDriftProbe | undefined): LiveDriftRecord {
   if (!p || p.unknown || (p.content === undefined && p.ledger === undefined)) {
     return {
@@ -213,6 +245,17 @@ function formatLiveDrift(rec: LiveDriftRecord): string {
   return parts.join(" ");
 }
 
+function formatFetchProjection(rec: FetchProjectionRecord): string {
+  const parts = [`fetch_projection: ${rec.state}`];
+  if (rec.oid) parts.push(`oid=${rec.oid.slice(0, 12)}`);
+  if (rec.observed_at) parts.push(`observed_at=${rec.observed_at}`);
+  if (rec.age_minutes !== undefined) parts.push(`age_minutes=${rec.age_minutes}`);
+  parts.push(`warn_after=${rec.warn_after_minutes}m`);
+  parts.push(`error_after=${rec.error_after_minutes}m`);
+  if (rec.detail) parts.push(rec.detail);
+  return parts.join(" ");
+}
+
 function formatPlane(name: string, rec: PlaneRecord): string {
   const parts = [`${name}: ${rec.state}`];
   if (rec.oid) parts.push(`oid=${rec.oid.slice(0, 12)}`);
@@ -236,14 +279,17 @@ export function composeCopyStatus(input: {
   const live = liveRecord(input.live);
   const github = githubRecord(input.github);
   const local_git = localRecord(input.local, input.github.oid);
+  const fetch_projection = fetchProjectionRecord(input.liveDrift);
   const live_drift = liveDriftRecord(input.liveDrift);
-  const humanHint = [
+  const lines = [
     formatPlane("live", live),
     formatPlane("github", github),
     formatPlane("local_git", local_git),
-    formatLiveDrift(live_drift),
-  ].join("\n");
-  return { live, github, local_git, live_drift, humanHint };
+  ];
+  if (input.liveDrift !== undefined) lines.push(formatFetchProjection(fetch_projection));
+  lines.push(formatLiveDrift(live_drift));
+  const humanHint = lines.join("\n");
+  return { live, github, local_git, fetch_projection, live_drift, humanHint };
 }
 
 export async function runCopyStatus(deps: CopyStatusDeps): Promise<CopyStatus> {

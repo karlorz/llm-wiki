@@ -9,7 +9,7 @@ snapshot_non_promotable_path() {
             return 0 ;;
         tmp|tmp/*|logs|logs/*|meta/log-events|meta/log-events/*)
             return 0 ;;
-        raw/._.DS_Store|._.DS_Store)
+        .DS_Store|*/.DS_Store|._.DS_Store|*/._.DS_Store)
             return 0 ;;
         ._*)
             return 0 ;;

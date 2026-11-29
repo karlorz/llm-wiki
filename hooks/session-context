@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Shared SessionStart context helpers for skillwiki hook entrypoints.
 
+# Codex 0.164.0 spills hook additionalContext above 2,500 approximate tokens
+# (4 bytes per token), so 2 KiB of optional memory stays inside the ~10 KiB
+# per-hook budget alongside the activation and workflow essentials.
+SESSION_MEMORY_MAX_BYTES=2048
+
 read_workflow_config() {
     local file="$1"
 
@@ -307,12 +312,118 @@ strip_frontmatter_for_session() {
     ' "$file" 2>/dev/null
 }
 
+clip_utf8_bytes() {
+    local text="$1"
+    local max_bytes="$2"
+
+    # Read one record so awk consumes all input and cannot trip pipefail with
+    # SIGPIPE. Trim an incomplete UTF-8 sequence at the byte boundary.
+    printf '%s' "$text" | LC_ALL=C awk -v max="$max_bytes" '
+        BEGIN {
+            RS = "\034"
+            for (i = 0; i < 256; i += 1) ord[sprintf("%c", i)] = i
+        }
+        {
+            if (NR > 1) text = text "\034"
+            text = text $0
+        }
+        END {
+            n = length(text)
+            if (n <= max) {
+                printf "%s", text
+                exit
+            }
+            cut = max
+            next_byte = ord[substr(text, cut + 1, 1)]
+            if (next_byte >= 128 && next_byte <= 191) {
+                pos = cut
+                while (pos > 0) {
+                    b = ord[substr(text, pos, 1)]
+                    if (b < 128 || b > 191) break
+                    pos -= 1
+                }
+                if (pos > 0) {
+                    lead = ord[substr(text, pos, 1)]
+                    need = 0
+                    if (lead >= 192 && lead <= 223) need = 2
+                    else if (lead >= 224 && lead <= 239) need = 3
+                    else if (lead >= 240 && lead <= 247) need = 4
+                    if (need == 0 || pos + need - 1 > cut) cut = pos - 1
+                } else {
+                    cut = 0
+                }
+            } else if (cut > 0) {
+                last = ord[substr(text, cut, 1)]
+                if (last >= 192 && last <= 247) cut -= 1
+            }
+            printf "%s", substr(text, 1, cut)
+        }
+    '
+}
+
+print_memory_omission() {
+    local shown_bytes="$1"
+    local total_bytes="$2"
+    local pointer="$3"
+    local protected="$4"
+    local omitted_bytes=$((total_bytes - shown_bytes))
+    local pointer_text=""
+    local retrieval
+
+    if [[ -n "$pointer" ]]; then
+        pointer_text=" at \`${pointer}\`"
+    fi
+
+    if [[ "$pointer" == "meta/latest-session-brief.md" ]]; then
+        retrieval="Read the full published brief on demand with the SkillWiki MCP read tool (\`wiki_read_page\`)${pointer_text}."
+    else
+        retrieval="Read the published brief through SkillWiki MCP (\`wiki_read_page\`, \`meta/latest-session-brief.md\`); its content may differ from this local or computed brief."
+    fi
+    if [[ "$protected" == "true" ]]; then
+        retrieval="The bound vault is protected. ${retrieval} Keep reads through MCP; do not use local writes or mutate the vault."
+    else
+        retrieval="${retrieval} Retrieve local or computed memory with the read-only \`skillwiki session-brief\` command; never mutate the vault from startup context."
+    fi
+
+    printf '_Optional memory truncated: showing first %s of %s bytes (%s bytes omitted). %s_\n' \
+        "$shown_bytes" "$total_bytes" "$omitted_bytes" "$retrieval"
+}
+
+emit_bounded_session_memory() {
+    local source_line="$1"
+    local pointer="$2"
+    local protected="$3"
+    local body="$4"
+    local max_bytes="${SESSION_MEMORY_MAX_BYTES:-2048}"
+    local body_bytes
+    local clipped
+    local shown_bytes
+
+    body_bytes=$(printf '%s' "$body" | LC_ALL=C wc -c | tr -d '[:space:]')
+    [[ "$body_bytes" =~ ^[0-9]+$ ]] || body_bytes=0
+
+    printf '## Dynamic Session Memory\n\n'
+    printf '%s\n\n' "$source_line"
+
+    if (( body_bytes <= max_bytes )); then
+        printf '%s' "$body"
+        return 0
+    fi
+
+    clipped=$(clip_utf8_bytes "$body" "$max_bytes")
+    shown_bytes=$(printf '%s' "$clipped" | LC_ALL=C wc -c | tr -d '[:space:]')
+    [[ "$shown_bytes" =~ ^[0-9]+$ ]] || shown_bytes=0
+    printf '%s\n\n' "$clipped"
+    print_memory_omission "$shown_bytes" "$body_bytes" "$pointer" "$protected"
+}
+
 read_session_brief_candidate() {
     local vault="$1"
     local file="$2"
     local label="$3"
     local max_age_hours="$4"
     local strip_frontmatter="${5:-false}"
+    local protected="${6:-false}"
 
     [[ -f "$file" ]] || return 1
 
@@ -336,14 +447,16 @@ read_session_brief_candidate() {
         freshness="stale"
     fi
 
-    printf '## Dynamic Session Memory\n\n'
-    printf '_Source: %s; Session brief age: %s (%sh)._ \n\n' "$label" "$freshness" "$age_hours"
-
+    local body
     if [[ "$strip_frontmatter" == "true" ]]; then
-        strip_frontmatter_for_session "$file"
+        body=$(strip_frontmatter_for_session "$file")
     else
-        cat "$file" 2>/dev/null
+        body=$(cat "$file" 2>/dev/null)
     fi
+
+    emit_bounded_session_memory \
+        "_Source: ${label}; Session brief age: ${freshness} (${age_hours}h)._ " \
+        "$label" "$protected" "$body"
 }
 
 compute_session_brief_readonly() {
@@ -354,6 +467,7 @@ compute_session_brief_readonly() {
 }
 
 build_dynamic_session_memory() {
+    local protected="${1:-false}"
     local vault
     vault=$(resolve_vault_path_for_session)
     [[ -n "$vault" && -d "$vault" ]] || return 0
@@ -362,20 +476,20 @@ build_dynamic_session_memory() {
     local committed_file="${vault}/meta/latest-session-brief.md"
     local brief
 
-    if brief=$(read_session_brief_candidate "$vault" "$cache_file" ".skillwiki/session-brief.md" 72 false); then
+    if brief=$(read_session_brief_candidate "$vault" "$cache_file" ".skillwiki/session-brief.md" 72 false "$protected"); then
         printf '%s' "$brief"
         return 0
     fi
 
-    if brief=$(read_session_brief_candidate "$vault" "$committed_file" "meta/latest-session-brief.md" 72 true); then
+    if brief=$(read_session_brief_candidate "$vault" "$committed_file" "meta/latest-session-brief.md" 72 true "$protected"); then
         printf '%s' "$brief"
         return 0
     fi
 
     if brief=$(compute_session_brief_readonly "$vault"); then
-        printf '## Dynamic Session Memory\n\n'
-        printf '_Source: read-only `skillwiki session-brief --project auto --human` fallback._\n\n'
-        printf '%s' "$brief"
+        emit_bounded_session_memory \
+            '_Source: read-only `skillwiki session-brief --project auto --human` fallback._' \
+            "" "$protected" "$brief"
         return 0
     fi
 
@@ -417,6 +531,13 @@ build_runtime_host_context() {
 - Declared outbound SSH from this source: unknown
 - Guidance: host identity is unresolved; do not assume local vs remote role. Inspect runtime or ask before SSH/deploy/sync work.
 EOF
+}
+
+runtime_host_is_protected() {
+    case "$1" in
+        *'protected: `true`'*|*"protected: true"*) return 0 ;;
+    esac
+    return 1
 }
 
 escape_for_json() {
@@ -499,22 +620,22 @@ build_skillwiki_session_context() {
     local project_workflow_context
     local dynamic_session_memory=""
     local runtime_host_context
+    local vault_protected="false"
     local session_context
 
     project_workflow_context=$(build_project_workflow_context)
-    if ! skip_session_brief; then
-        dynamic_session_memory=$(build_dynamic_session_memory)
-    fi
     runtime_host_context=$(build_runtime_host_context)
+    if runtime_host_is_protected "$runtime_host_context"; then
+        vault_protected="true"
+    fi
+    if ! skip_session_brief; then
+        dynamic_session_memory=$(build_dynamic_session_memory "$vault_protected")
+    fi
 
     session_context=$'### Skillwiki Activation\n\nSkillwiki is active for this workspace. Below are the capability guidelines for local reference:'
     if [[ -n "$runtime_host_context" ]]; then
         session_context+=$'\n\n'
         session_context+="$runtime_host_context"
-    fi
-    if [[ -n "$dynamic_session_memory" ]]; then
-        session_context+=$'\n\n'
-        session_context+="$dynamic_session_memory"
     fi
     if [[ -n "$project_workflow_context" ]]; then
         session_context+=$'\n\n'
@@ -522,6 +643,10 @@ build_skillwiki_session_context() {
     fi
     session_context+=$'\n\n'
     session_context+="$skill_content"
+    if [[ -n "$dynamic_session_memory" ]]; then
+        session_context+=$'\n\n'
+        session_context+="$dynamic_session_memory"
+    fi
 
     printf '%s' "$session_context"
 }

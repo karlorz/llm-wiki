@@ -287,7 +287,9 @@ describe("Hardening Probes (T5)", () => {
       expect(res.status).toBe("warn");
       expect(res.detail).toContain("3 .DS_Store file(s) found");
       expect(res.detail).toContain("concepts/.DS_Store");
-      expect(res.detail).toContain("find");
+      expect(res.detail).toContain("files retained");
+      expect(res.detail).not.toContain("-delete");
+      expect(readFileSync(join(v, "concepts", ".DS_Store"), "utf8")).toBe("mock binary");
     });
   });
 

@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
+import { platform } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { ok, err, ExitCode, type Result } from "@skillwiki/shared";
 import { git } from "../utils/git.js";
@@ -10,7 +11,12 @@ import {
 } from "../utils/remote-health.js";
 import { countEventLedgerFiles, measureDirtyVolume } from "../utils/vault-write-gates.js";
 import { inspectConfiguredFetchProjection } from "../utils/fetch-projection.js";
-import { measureAuthoritativeLiveDrift } from "../utils/live-drift.js";
+import {
+  measureAuthoritativeLiveDrift,
+  measureSnapshotFreshness,
+  snapshotFreshnessThresholds,
+  type SnapshotFreshnessRecord,
+} from "../utils/live-drift.js";
 import {
   runCopyStatus as runCopyStatusCore,
   type CopyStatus,
@@ -24,6 +30,10 @@ export interface CopyStatusInput {
   s3Ok?: boolean;
   s3Writable?: boolean;
   s3WritableError?: string;
+  /** Test seam for deterministic freshness; production uses the clock. */
+  nowMs?: number;
+  /** Test seam for the snapshot cadence; production reads VS_SNAPSHOT_CADENCE_MINUTES. */
+  cadenceMinutes?: number;
   deps?: CopyStatusDeps;
 }
 
@@ -40,6 +50,31 @@ function comparablePath(path: string): string {
 function pathsAreNested(left: string, right: string): boolean {
   const rel = relative(comparablePath(left), comparablePath(right));
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+export function resolveSnapshotCadenceMinutes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.VS_SNAPSHOT_CADENCE_MINUTES;
+  if (raw === undefined) return 30;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 30;
+}
+
+/** Platform log directory used by doctor; do not discover a repo-local log. */
+function snapshotLogPath(home: string): string | undefined {
+  if (!home) return undefined;
+  const dir =
+    platform() === "darwin"
+      ? join(home, "Library", "Logs")
+      : join(home, ".local", "state", "vault-sync", "log");
+  return join(dir, "wiki-snapshot.log");
+}
+
+function unknownSnapshot(detail: string, cadenceMinutes: number): SnapshotFreshnessRecord {
+  return {
+    state: "unknown",
+    ...snapshotFreshnessThresholds(cadenceMinutes),
+    detail,
+  };
 }
 
 export function defaultCopyStatusDeps(input: CopyStatusInput): CopyStatusDeps {
@@ -142,12 +177,24 @@ export function defaultCopyStatusDeps(input: CopyStatusInput): CopyStatusDeps {
         detail,
       };
     },
-    probeLiveDrift() {
+    async probeLiveDrift() {
+      const nowMs =
+        typeof input.nowMs === "number" && Number.isFinite(input.nowMs)
+          ? input.nowMs
+          : Date.now();
+      const measuredAt = new Date(nowMs).toISOString();
+      const cadenceMinutes = input.cadenceMinutes ?? resolveSnapshotCadenceMinutes();
       if (!configuredProjection) {
+        const detail = projectionProblem ?? "live drift requires a configured fetch projection";
         return {
           unknown: true,
           reason_code: unmeasuredLiveDriftReason,
-          detail: projectionProblem ?? "live drift requires a configured fetch projection",
+          detail,
+          measuredAt,
+          snapshot: unknownSnapshot(
+            projectionProblem ?? "fetch projection not configured",
+            cadenceMinutes,
+          ),
         };
       }
       if (!existsSync(join(configuredProjection, ".git"))) {
@@ -155,9 +202,32 @@ export function defaultCopyStatusDeps(input: CopyStatusInput): CopyStatusDeps {
           unknown: true,
           reason_code: "fetch_projection_invalid",
           detail: invalidProjectionDetail,
+          measuredAt,
+          snapshot: unknownSnapshot(invalidProjectionDetail, cadenceMinutes),
         };
       }
-      return measureAuthoritativeLiveDrift(input.vault, configuredProjection);
+      try {
+        const measured = await measureAuthoritativeLiveDrift(input.vault, configuredProjection);
+        return {
+          ...measured,
+          measuredAt,
+          snapshot: measureSnapshotFreshness({
+            logPath: snapshotLogPath(input.home),
+            projectionHead: measured.projectionHead,
+            nowMs,
+            cadenceMinutes,
+          }),
+        };
+      } catch (error: unknown) {
+        const detail = `live drift measurement failed: ${error instanceof Error ? error.message : String(error)}`;
+        return {
+          unknown: true,
+          reason_code: "live_drift_unmeasured",
+          detail,
+          measuredAt,
+          snapshot: unknownSnapshot(detail, cadenceMinutes),
+        };
+      }
     },
   };
 }

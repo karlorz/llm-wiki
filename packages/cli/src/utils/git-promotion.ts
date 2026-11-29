@@ -10,7 +10,8 @@ export function isS3OwnedPath(path: string): boolean {
   if (/^(?:\.git|\.playwright-cli|\.pytest_cache|\.snapshots|\.superpowers|\.antigravitycli|\.drafts|\.rclone-bisync|\.Trashes|\.fseventsd|\.Spotlight-V100|__pycache__|node_modules|logs)(?:\/|$)/.test(rel)) {
     return false;
   }
-  if (/^(?:\.DS_Store|\.mypy_cache)(?:\/|$)/.test(rel) || rel.startsWith("._") || rel.endsWith(".pyc")) return false;
+  if (/(?:^|\/)(?:\.DS_Store|\._\.DS_Store)$/.test(rel)) return false;
+  if (/^\.mypy_cache(?:\/|$)/.test(rel) || rel.startsWith("._") || rel.endsWith(".pyc")) return false;
   if (rel.startsWith(".conflict") || rel.includes(".conflict-")) return false;
   if (rel === ".obsidian/plugins/remotely-save/data.json" || rel === ".obsidian/workspace.json") return false;
   if (/^\.obsidian\/plugins\/[^/]+\/main\.js$/.test(rel)) return false;
@@ -28,7 +29,7 @@ export function isGitPromotablePath(path: string): boolean {
     return false;
   }
   if (/^(?:tmp|logs)(?:\/|$)/.test(rel) || isEventLedgerPath(rel)) return false;
-  if (rel === "raw/._.DS_Store" || rel === "._.DS_Store" || rel.startsWith("._")) return false;
+  if (/(?:^|\/)(?:\.DS_Store|\._\.DS_Store)$/.test(rel) || rel.startsWith("._")) return false;
   if (rel.startsWith(".conflict") || rel.includes(".conflict-")) return false;
   return true;
 }

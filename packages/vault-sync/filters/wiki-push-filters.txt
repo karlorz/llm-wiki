@@ -26,6 +26,7 @@
 # Standard (mirrors bisync-filters.txt):
 - .git/
 - .DS_Store
+- ._.DS_Store
 - ._*
 - .Trashes
 - .fseventsd

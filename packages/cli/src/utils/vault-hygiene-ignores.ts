@@ -7,6 +7,7 @@
  *
  * Work-complete journals (`.skillwiki/work-complete/{opId}.env`) are crash
  * resume only. Completion SSOT is the work item + `meta/log-events/`.
+ * macOS Finder metadata (`.DS_Store`, `._.DS_Store`) is also local-only.
  */
 
 export const VAULT_HYGIENE_GITIGNORE_PATTERNS = [
@@ -26,6 +27,8 @@ export const VAULT_HYGIENE_GITIGNORE_PATTERNS = [
   ".drafts/",
   ".obsidian/plugins/*/main.js",
   ".claude/dev-loop/",
+  ".DS_Store",
+  "._.DS_Store",
 ] as const;
 
 /** Paths to unstage from `git add -A` (gitignore patterns without trailing slash). */
@@ -52,6 +55,8 @@ export const VAULT_SYNC_FILTER_REQUIRED_EXCLUDES = [
   ".drafts/",
   ".obsidian/plugins/*/main.js",
   ".claude/dev-loop/",
+  ".DS_Store",
+  "._.DS_Store",
 ] as const;
 
 export function missingIgnorePatterns(
@@ -88,8 +93,6 @@ export function renderVaultGitignoreTemplate(): string {
     "*.conflict-*",
     ".conflict*",
     ".claude/settings.local.json",
-    "._.DS_Store",
-    ".DS_Store",
     "logs",
     "tmp/",
     "",

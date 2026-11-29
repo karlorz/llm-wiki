@@ -21,6 +21,9 @@ const policyCases = [
   ["tmp", false],
   ["meta/log-events", false],
   ["raw/._.DS_Store", false],
+  [".DS_Store", false],
+  ["projects/example/.DS_Store", false],
+  ["projects/example/._.DS_Store", false],
   [".conflict-copy.md", false],
 ] as const;
 
@@ -60,5 +63,7 @@ describe("vault path classes", () => {
     expect(isS3OwnedPath(".skillwiki/managed-write.lock")).toBe(false);
     expect(isS3OwnedPath(".obsidian/plugins/remotely-save/data.json")).toBe(false);
     expect(isS3OwnedPath("index.md")).toBe(true);
+    expect(isS3OwnedPath("projects/example/.DS_Store")).toBe(false);
+    expect(isS3OwnedPath("projects/example/._.DS_Store")).toBe(false);
   });
 });

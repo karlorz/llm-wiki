@@ -1,8 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, rmSync, mkdtempSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const temporaryRoots: string[] = [];
+function tempDir(prefix: string): string {
+  const root = mkdtempSync(prefix);
+  temporaryRoots.push(root);
+  return root;
+}
+afterEach(() => {
+  for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 const SKILLS_DIR = join(__dirname, "..", "..", "..", "skills");
 const CODEX_PLUGIN_ROOT = join(__dirname, "..", "..", "..", "codex-skills");
@@ -13,7 +23,7 @@ const CODEX_HOOKS_MANIFEST = join(CODEX_PLUGIN_ROOT, "hooks", "hooks-codex.json"
 const ROOT_AGY_RUN_HOOK = join(REPO_ROOT, "hooks", "run-hook.cmd");
 
 function tempProject(): string {
-  const project = mkdtempSync(join(tmpdir(), "skillwiki-hook-project-"));
+  const project = tempDir(join(tmpdir(), "skillwiki-hook-project-"));
   mkdirSync(join(project, ".claude"), { recursive: true });
   return project;
 }
@@ -77,7 +87,7 @@ function runRootAgyHook(cwd: string, extraEnv: Record<string, string> = {}): str
 }
 
 function tempVault(): string {
-  const vault = mkdtempSync(join(tmpdir(), "skillwiki-hook-vault-"));
+  const vault = tempDir(join(tmpdir(), "skillwiki-hook-vault-"));
   mkdirSync(join(vault, ".skillwiki"), { recursive: true });
   mkdirSync(join(vault, "meta"), { recursive: true });
   writeFileSync(join(vault, "SCHEMA.md"), "# Schema\n");
@@ -92,13 +102,28 @@ function writeCacheBrief(vault: string, body: string): string {
   return path;
 }
 
+function writeOversizedUnicodeBrief(vault: string): string {
+  const line = "记忆胶囊 🧠 café — multiline ünïcode 🚀 中文";
+  const body = [
+    "# Session Brief",
+    "",
+    "FIRST_LINE_VISIBLE",
+    "中".repeat(700),
+    ...Array.from({ length: 300 }, (_, index) => `${index}: ${line}`),
+    "",
+    "TAIL_MARKER_SHOULD_BE_OMITTED",
+    "",
+  ].join("\n");
+  return writeCacheBrief(vault, body);
+}
+
 function setAgeHours(path: string, hours: number): void {
   const time = new Date(Date.now() - hours * 60 * 60 * 1000);
   utimesSync(path, time, time);
 }
 
 function fakeSkillwikiBin(script: string): string {
-  const bin = mkdtempSync(join(tmpdir(), "skillwiki-hook-bin-"));
+  const bin = tempDir(join(tmpdir(), "skillwiki-hook-bin-"));
   const file = join(bin, "skillwiki");
   writeFileSync(file, script);
   chmodSync(file, 0o755);
@@ -106,7 +131,7 @@ function fakeSkillwikiBin(script: string): string {
 }
 
 function fakeGnuStatBin(epoch: number): string {
-  const bin = mkdtempSync(join(tmpdir(), "skillwiki-hook-stat-"));
+  const bin = tempDir(join(tmpdir(), "skillwiki-hook-stat-"));
   const file = join(bin, "stat");
   writeFileSync(
     file,
@@ -280,7 +305,7 @@ describe("SessionStart hook", () => {
     expect(context).not.toContain("name: using-skillwiki");
   });
 
-  it("injects a fresh cached session brief before the skill guidance", () => {
+  it("injects a fresh cached session brief after essential guidance", () => {
     const project = tempProject();
     const vault = tempVault();
     writeCacheBrief(vault, "# Session Brief\n\nFresh cached memory capsule.\n");
@@ -289,7 +314,102 @@ describe("SessionStart hook", () => {
 
     expect(context).toContain("## Dynamic Session Memory");
     expect(context).toContain("Fresh cached memory capsule.");
-    expect(context.indexOf("## Dynamic Session Memory")).toBeLessThan(context.indexOf("# SkillWiki Activation"));
+    expect(context.indexOf("# SkillWiki Activation")).toBeLessThan(context.indexOf("## Dynamic Session Memory"));
+    expect(context.indexOf("## Project Workflow Profile")).toBeLessThan(context.indexOf("## Dynamic Session Memory"));
+  });
+
+  it("orders complete essential guidance before bounded Unicode session memory", () => {
+    const project = tempProject();
+    const vault = tempVault();
+    writeOversizedUnicodeBrief(vault);
+
+    const context = runClaudeHook(project, { WIKI_PATH: vault });
+
+    const activation = context.indexOf("# SkillWiki Activation");
+    const workflow = context.indexOf("## Project Workflow Profile");
+    const memory = context.indexOf("## Dynamic Session Memory");
+
+    expect(activation).toBeGreaterThanOrEqual(0);
+    expect(workflow).toBeGreaterThanOrEqual(0);
+    expect(memory).toBeGreaterThanOrEqual(0);
+    expect(activation).toBeLessThan(memory);
+    expect(workflow).toBeLessThan(memory);
+    expect(context.indexOf("## Runtime Host Context")).toBeLessThan(memory);
+
+    expect(context).toContain("## Managed-Write Safety");
+    expect(context).toContain("## Drift and Canonical Paths");
+    expect(context).toContain("- `workflow_profile`: `native`");
+
+    const memorySection = context.slice(memory);
+    expect(Buffer.byteLength(memorySection, "utf8")).toBeLessThanOrEqual(3072);
+    expect(memorySection).toContain("FIRST_LINE_VISIBLE");
+    expect(memorySection).not.toContain("TAIL_MARKER_SHOULD_BE_OMITTED");
+    expect(memorySection).toContain("Optional memory truncated");
+    expect(memorySection).toMatch(/showing first \d+ of \d+ bytes \(\d+ bytes omitted\)/);
+    const shownBytes = Number(memorySection.match(/showing first (\d+) of/)?.[1]);
+    expect(shownBytes).toBeGreaterThan(0);
+    expect(shownBytes).toBeLessThanOrEqual(2048);
+    expect(memorySection).toContain("wiki_read_page");
+    expect(memorySection).toContain("meta/latest-session-brief.md");
+    expect(memorySection).toContain("may differ from this local or computed brief");
+    expect(Buffer.byteLength(context, "utf8")).toBeLessThanOrEqual(10_000);
+    expect(memorySection).toContain("never mutate the vault");
+    expect(context).not.toContain("\uFFFD");
+  });
+
+  it("keeps large-memory startup under the Codex budget in every shipped hook", () => {
+    const project = tempProject();
+    const vault = tempVault();
+    writeOversizedUnicodeBrief(vault);
+    for (const runHook of [runClaudeHook, runCodexHook, runRootAgyHook]) {
+      const context = runHook(project, { WIKI_PATH: vault });
+      expect(Buffer.byteLength(context, "utf8")).toBeLessThanOrEqual(10_000);
+      expect(context.indexOf("## Managed-Write Safety")).toBeLessThan(context.indexOf("## Dynamic Session Memory"));
+      expect(context).toContain("Optional memory truncated");
+    }
+  });
+
+  it("preserves short Unicode session memory without an omission marker", () => {
+    const project = tempProject();
+    const vault = tempVault();
+    writeCacheBrief(vault, "# Session Brief\n\nShort 记忆 🧠 café capsule.\n");
+
+    const context = runClaudeHook(project, { WIKI_PATH: vault });
+
+    expect(context).toContain("Short 记忆 🧠 café capsule.");
+    expect(context).not.toContain("Optional memory truncated");
+    expect(context.indexOf("# SkillWiki Activation")).toBeLessThan(context.indexOf("## Dynamic Session Memory"));
+  });
+
+  it("uses an MCP-first retrieval hint when a protected vault memory is truncated", () => {
+    const project = tempProject();
+    const vault = tempVault();
+    writeOversizedUnicodeBrief(vault);
+    const bin = fakeSkillwikiBin(`#!/usr/bin/env bash
+if [ "\${1:-}" = "--human" ] && [ "\${2:-}" = "fleet" ] && [ "\${3:-}" = "context" ]; then
+  cat <<'OUT'
+## Runtime Host Context
+
+- Current machine: \`sg01\` (source: \`SKILLWIKI_HOST_ID\`)
+- Fleet role: \`snapshotter\`; protected: \`true\`; writes_to: \`github\`
+- Guidance: this session is already on \`sg01\`.
+OUT
+  exit 0
+fi
+exit 42
+`);
+
+    const context = runClaudeHook(project, {
+      WIKI_PATH: vault,
+      SKILLWIKI_HOST_ID: "sg01",
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+    });
+
+    const memorySection = context.slice(context.indexOf("## Dynamic Session Memory"));
+    expect(memorySection).toContain("The bound vault is protected");
+    expect(memorySection).toContain("wiki_read_page");
+    expect(memorySection).toContain("do not use local writes or mutate the vault");
+    expect(memorySection).not.toContain("read-only `skillwiki session-brief`");
   });
 
   it("uses committed latest-session-brief when the local cache is missing", () => {
@@ -449,7 +569,7 @@ exit 42
   });
 
   it("omits Dynamic Session Memory in AMH isolate collect directories", () => {
-    const isolate = mkdtempSync(join(tmpdir(), "amh-iso-"));
+    const isolate = tempDir(join(tmpdir(), "amh-iso-"));
     mkdirSync(join(isolate, ".claude"), { recursive: true });
     const vault = tempVault();
     writeCacheBrief(vault, "# Session Brief\n\nWeekly work plan must not leak into isolate extracts.\n");

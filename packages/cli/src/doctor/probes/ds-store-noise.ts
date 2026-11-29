@@ -1,15 +1,22 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, type Dirent } from "node:fs";
 import { join } from "node:path";
 import type { CheckResult, DoctorContext, DoctorProbe } from "../types.js";
 import { check } from "./helpers.js";
 
-const VAULT_TRACKED_DIRS = ["raw", "entities", "concepts", "comparisons", "queries", "meta", "_archive", "_Templates"];
+export interface DsStoreScanOptions {
+  /** Injectable directory reader; tests use it to simulate unreadable dirs. */
+  readDir?: (dir: string) => Dirent[];
+}
 
 /**
- * Audit .DS_Store files across all vault tracked directories.
+ * Audit .DS_Store files across the whole vault tree.
  * Returns advisory warning (G11) with count and sample paths when found.
+ * .git, node_modules, and symlinks are never followed.
  */
-export function checkDsStoreNoise(resolvedPath: string | undefined): CheckResult {
+export function checkDsStoreNoise(
+  resolvedPath: string | undefined,
+  options: DsStoreScanOptions = {},
+): CheckResult {
   if (resolvedPath === undefined) {
     return check("pass", "ds_store_noise", "No .DS_Store noise", "No vault path — check skipped");
   }
@@ -18,41 +25,44 @@ export function checkDsStoreNoise(resolvedPath: string | undefined): CheckResult
   }
 
   const found: string[] = [];
+  const unreadable: string[] = [];
+  const readDir = options.readDir ?? ((dir: string) => readdirSync(dir, { withFileTypes: true }));
 
   function walk(dir: string, rel: string): void {
-    let entries;
+    let entries: Dirent[];
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = readDir(dir);
     } catch {
+      unreadable.push(rel || ".");
       return;
     }
     for (const entry of entries) {
-      if (entry.name === ".DS_Store") {
-        found.push(rel ? `${rel}/.DS_Store` : ".DS_Store");
+      if (entry.isSymbolicLink()) continue;
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.name === ".DS_Store" || entry.name === "._.DS_Store") {
+        found.push(entryRel);
       } else if (entry.isDirectory()) {
-        // Skip .git and node_modules
         if (entry.name === ".git" || entry.name === "node_modules") continue;
-        walk(join(dir, entry.name), rel ? `${rel}/${entry.name}` : entry.name);
+        walk(join(dir, entry.name), entryRel);
       }
     }
   }
 
-  // Walk root and standard tracked directories if present
-  let scannedAny = false;
-  for (const sub of VAULT_TRACKED_DIRS) {
-    const subDir = join(resolvedPath, sub);
-    if (existsSync(subDir)) {
-      scannedAny = true;
-      walk(subDir, sub);
-    }
-  }
+  walk(resolvedPath, "");
 
-  // If no standard tracked subdirectories exist, scan root directly
-  if (!scannedAny) {
-    walk(resolvedPath, "");
-  }
+  const unreadableNote = unreadable.length > 0
+    ? `; ${unreadable.length} director${unreadable.length === 1 ? "y" : "ies"} unreadable — scan incomplete: ${unreadable.slice(0, 3).join(", ")}`
+    : "";
 
   if (found.length === 0) {
+    if (unreadable.length > 0) {
+      return check(
+        "warn",
+        "ds_store_noise",
+        "No .DS_Store noise",
+        `${unreadable.length} director${unreadable.length === 1 ? "y" : "ies"} unreadable — .DS_Store scan incomplete: ${unreadable.slice(0, 3).join(", ")}`
+      );
+    }
     return check("pass", "ds_store_noise", "No .DS_Store noise", "No .DS_Store files found in vault");
   }
 
@@ -62,7 +72,7 @@ export function checkDsStoreNoise(resolvedPath: string | undefined): CheckResult
     "warn",
     "ds_store_noise",
     "No .DS_Store noise",
-    `${found.length} .DS_Store file(s) found (${examples}${more}) — remove with: find ${resolvedPath} -name .DS_Store -delete`
+    `${found.length} .DS_Store file(s) found (${examples}${more}); files retained; keep Finder metadata excluded from Git promotion and synchronization${unreadableNote}`
   );
 }
 
