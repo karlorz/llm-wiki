@@ -43,7 +43,7 @@ export interface SourceLifecycleItem {
   effective_disposition?: SourceDisposition;
   disposition_identity_mismatch?: boolean;
   compile_status?: "none" | "compiling" | "review-open" | "review-closed";
-  review_status?: "open" | "accepted" | "needs-fix" | "dismissed";
+  review_status?: "open" | "accepted" | "needs-fix" | "dismissed" | "evidence-needed";
 }
 
 export interface SourceInventoryOutput {

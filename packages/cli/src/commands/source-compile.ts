@@ -1,11 +1,13 @@
 import { ExitCode, ok, type Result } from "@skillwiki/shared";
 import {
+  applyPublicationHoldReconciliation,
   applySourceCompileClaim,
   applySourceCompilePublished,
   applySourceCompileRelease,
   applySourceReview,
   listCompileStatus,
   listSourceReviews,
+  planPublicationHoldReconciliation,
   planSourceCompileClaim,
   planSourceCompilePublished,
   planSourceCompileRelease,
@@ -76,6 +78,35 @@ export async function runSourceReview(input: SourceCompileMutateInput & { status
   const applied = await applySourceReview({ ...input, approve: input.approve! });
   if (!applied.ok) return { exitCode: ExitCode.USAGE, result: applied };
   return { exitCode: ExitCode.OK, result: ok({ ...applied.data, humanHint: `${input.status} review for ${input.rawPath}` }) };
+}
+
+export interface PublicationHoldReconcileInput {
+  vault: string;
+  originalOperationId: string;
+  status: ReviewStatus;
+  reason: string;
+  sessionKind: SessionKindName;
+  mappedTarget?: string;
+  targetMissing?: boolean;
+  actor?: string;
+  hostId?: string;
+  write?: boolean;
+  approve?: string;
+}
+
+export async function runPublicationHoldReconciliation(input: PublicationHoldReconcileInput): Promise<{ exitCode: number; result: Result<unknown> }> {
+  if (!input.write) {
+    const plan = await planPublicationHoldReconciliation(input);
+    return { exitCode: plan.ok ? ExitCode.OK : ExitCode.USAGE, result: plan };
+  }
+  const missing = writeGuard(input.approve);
+  if (missing) return { exitCode: ExitCode.USAGE, result: missing };
+  const applied = await applyPublicationHoldReconciliation({ ...input, approve: input.approve! });
+  if (!applied.ok) return { exitCode: ExitCode.USAGE, result: applied };
+  return {
+    exitCode: ExitCode.OK,
+    result: ok({ ...applied.data, humanHint: `reconciled ${input.originalOperationId} as ${input.status}` }),
+  };
 }
 
 export async function runSourceCompileStatus(input: { vault: string; now?: string }): Promise<{ exitCode: number; result: Result<unknown> }> {

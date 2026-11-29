@@ -2,22 +2,27 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type SkillwikiLogEventV1 } from "../../src/utils/log-events.js";
+import { readLogEvents, writeLogEvent, type SkillwikiLogEventV1 } from "../../src/utils/log-events.js";
 import {
   COMPILE_CLAIM_TTL_MS,
+  applyPublicationHoldReconciliation,
   applySourceCompileClaim,
   applySourceCompilePublished,
   applySourceCompileRelease,
   applySourceReview,
   effectiveCompileState,
+  listSourceReviews,
+  planPublicationHoldReconciliation,
   planSourceCompileClaim,
   planSourceCompilePublished,
   planSourceCompileRelease,
   planSourceReview,
   projectSourceCompileEvents,
+  type ReviewStatus,
 } from "../../src/utils/source-compile.js";
 import { completeSha256 } from "../../src/utils/source-dispositions.js";
 import { applySourceDisposition, planSourceDisposition } from "../../src/utils/source-dispositions.js";
+import { operationId } from "../../src/utils/operation-id.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -45,6 +50,47 @@ function event(partial: Partial<SkillwikiLogEventV1> & Pick<SkillwikiLogEventV1,
     target: partial.target,
     metadata: partial.metadata,
   };
+}
+
+function writeTypedPage(root: string, target: string, body = "Body\n"): string {
+  mkdirSync(join(root, ...target.split("/").slice(0, -1)), { recursive: true });
+  const text = `---\ntitle: Held Page\ncreated: 2026-08-17\nupdated: 2026-08-17\ntype: query\ntags: [tooling]\nsources: []\n---\n${body}`;
+  writeFileSync(join(root, target), text);
+  return text;
+}
+
+async function writeHoldReview(
+  root: string,
+  target: string,
+  completeHash: string,
+  opts: { occurredAt?: string; status?: ReviewStatus; holdOrigin?: boolean; turnId?: string } = {},
+): Promise<string> {
+  const occurredAt = opts.occurredAt ?? "2026-08-17T00:00:00.000Z";
+  const turnId = opts.turnId ?? operationId("publication-hold-turn", [target, completeHash, occurredAt]);
+  const opId = operationId("source-review-open", [target, turnId, occurredAt]);
+  const status = opts.status ?? "open";
+  const written = await writeLogEvent(root, {
+    schema: "skillwiki-log-event/v1",
+    operation_id: opId,
+    occurred_at: occurredAt,
+    host_id: "test-host",
+    actor: "tester",
+    kind: "source-review",
+    target,
+    note: "Publication held for review: schema-invalid",
+    metadata: {
+      raw_path: target,
+      complete_sha256: completeHash,
+      turn_id: turnId,
+      status,
+      typed_paths: [target],
+      reason: "Publication held for review: schema-invalid",
+      ...(opts.holdOrigin === false ? {} : { hold_origin: "publication-hold" }),
+      hold_reasons: ["schema-invalid"],
+    },
+  });
+  if (!written.ok) throw new Error(`hold event failed: ${written.error}`);
+  return opId;
 }
 
 describe("source compile projection", () => {
@@ -203,6 +249,51 @@ describe("source compile projection", () => {
       completeSha256: "f".repeat(64),
       now: "2026-08-17T00:02:00.000Z",
     }).identityMismatch).toBe(true);
+  });
+
+  it("keeps old hold events valid and parses evidence-needed plus hold metadata", () => {
+    const projected = projectSourceCompileEvents([
+      event({
+        kind: "source-review",
+        target: "queries/old-hold.md",
+        metadata: {
+          raw_path: "queries/old-hold.md",
+          complete_sha256: "b".repeat(64),
+          turn_id: "c".repeat(64),
+          status: "open",
+          reason: "held",
+          hold_reasons: ["broken-wikilink"],
+        },
+      }),
+      event({
+        operation_id: "d".repeat(64),
+        occurred_at: "2026-08-17T00:05:00.000Z",
+        kind: "source-review",
+        target: "queries/reconciled.md",
+        metadata: {
+          raw_path: "queries/reconciled.md",
+          complete_sha256: "e".repeat(64),
+          turn_id: "f".repeat(64),
+          status: "evidence-needed",
+          reason: "need evidence",
+          hold_origin: "publication-hold",
+          reconciles_operation_id: "a".repeat(64),
+          mapped_raw_path: "queries/mapped.md",
+          target_missing: false,
+        },
+      }),
+    ]);
+    expect(projected.ok).toBe(true);
+    if (!projected.ok) return;
+    expect(projected.data[0]).toMatchObject({ hold_reasons: ["broken-wikilink"] });
+    expect(projected.data[0].hold_origin).toBeUndefined();
+    expect(projected.data[1]).toMatchObject({
+      status: "evidence-needed",
+      hold_origin: "publication-hold",
+      reconciles_operation_id: "a".repeat(64),
+      mapped_raw_path: "queries/mapped.md",
+      target_missing: false,
+    });
   });
 });
 
@@ -479,5 +570,432 @@ describe("source compile plan/apply", () => {
       sessionKind: "interactive",
     });
     expect(bad.ok).toBe(false);
+  });
+});
+
+describe("publication hold reconciliation", () => {
+  it("reconciles a held typed page to evidence-needed", async () => {
+    const { root } = vault();
+    const target = "queries/held.md";
+    const text = writeTypedPage(root, target);
+    const holdHash = completeSha256(text);
+    const originalOp = await writeHoldReview(root, target, holdHash);
+
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Need more evidence",
+      sessionKind: "interactive",
+      actor: "alice",
+      hostId: "host-a",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.data.raw_path).toBe(target);
+    expect(plan.data.original_operation_id).toBe(originalOp);
+    expect(plan.data.complete_sha256).toBe(holdHash);
+
+    const applied = await applyPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Need more evidence",
+      sessionKind: "interactive",
+      actor: "alice",
+      hostId: "host-a",
+      approve: plan.data.approval_token,
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.data.created).toBe(true);
+
+    const events = await readLogEvents(root);
+    expect(events.ok).toBe(true);
+    if (!events.ok) return;
+    const reconciliation = events.data.find((entry) => entry.operation_id === applied.data.operation_id);
+    expect(reconciliation?.kind).toBe("source-review");
+    expect(reconciliation?.target).toBe(target);
+    expect(reconciliation?.metadata).toMatchObject({
+      raw_path: target,
+      turn_id: plan.data.turn_id,
+      status: "evidence-needed",
+      hold_origin: "publication-hold",
+      reconciles_operation_id: originalOp,
+      original_complete_sha256: holdHash,
+      complete_sha256: holdHash,
+      hold_reasons: ["schema-invalid"],
+    });
+    expect(events.data.filter((entry) => entry.kind === "source-review")).toHaveLength(2);
+
+    const listed = await listSourceReviews({ vault: root });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.data.items).toHaveLength(1);
+    expect(listed.data.items[0]).toMatchObject({
+      raw_path: target,
+      status: "evidence-needed",
+      hold_origin: "publication-hold",
+      target_missing: false,
+      identity_drift: false,
+      reconciles_operation_id: originalOp,
+    });
+  });
+
+  it("reports hash drift before reconciliation and clears it after binding the current hash", async () => {
+    const { root } = vault();
+    const target = "queries/drift-hash.md";
+    const firstText = writeTypedPage(root, target, "First\n");
+    const holdHash = completeSha256(firstText);
+    const originalOp = await writeHoldReview(root, target, holdHash);
+
+    const secondText = writeTypedPage(root, target, "Second\n");
+    const before = await listSourceReviews({ vault: root });
+    expect(before.ok).toBe(true);
+    if (!before.ok) return;
+    expect(before.data.items[0]).toMatchObject({ identity_drift: true, target_missing: false });
+
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Rebind current page",
+      sessionKind: "interactive",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.data.complete_sha256).toBe(completeSha256(secondText));
+    await applyPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Rebind current page",
+      sessionKind: "interactive",
+      approve: plan.data.approval_token,
+    });
+
+    const after = await listSourceReviews({ vault: root });
+    expect(after.ok).toBe(true);
+    if (!after.ok) return;
+    expect(after.data.items[0]).toMatchObject({
+      identity_drift: false,
+      reconciles_operation_id: originalOp,
+    });
+  });
+
+  it("reconciles a missing hold target through an explicit mapped typed page", async () => {
+    const { root } = vault();
+    const target = "queries/original.md";
+    const mapped = "queries/mapped.md";
+    const mappedText = writeTypedPage(root, mapped);
+    const originalOp = await writeHoldReview(root, target, "a".repeat(64));
+
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Target moved",
+      sessionKind: "interactive",
+      mappedTarget: mapped,
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.data.mapped_raw_path).toBe(mapped);
+    expect(plan.data.complete_sha256).toBe(completeSha256(mappedText));
+
+    const applied = await applyPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Target moved",
+      sessionKind: "interactive",
+      mappedTarget: mapped,
+      approve: plan.data.approval_token,
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+
+    const events = await readLogEvents(root);
+    expect(events.ok).toBe(true);
+    if (!events.ok) return;
+    const reconciliation = events.data.find((entry) => entry.operation_id === applied.data.operation_id);
+    expect(reconciliation?.metadata).toMatchObject({
+      raw_path: target,
+      mapped_raw_path: mapped,
+      complete_sha256: completeSha256(mappedText),
+    });
+    expect(reconciliation?.metadata.target_missing).toBeUndefined();
+
+    const listed = await listSourceReviews({ vault: root });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.data.items[0]).toMatchObject({
+      raw_path: target,
+      mapped_raw_path: mapped,
+      target_missing: false,
+      identity_drift: false,
+    });
+  });
+
+  it("requires an explicit missing-target acknowledgement when the hold target is gone", async () => {
+    const { root } = vault();
+    const target = "queries/missing.md";
+    const originalOp = await writeHoldReview(root, target, "a".repeat(64), { holdOrigin: false });
+
+    const rejected = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Missing target",
+      sessionKind: "interactive",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error).toBe("SOURCE_HOLD_RECONCILE_TARGET_MISSING");
+
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Missing target acknowledged",
+      sessionKind: "interactive",
+      targetMissing: true,
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.data.target_missing).toBe(true);
+    expect(plan.data.complete_sha256).toBeUndefined();
+
+    const applied = await applyPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Missing target acknowledged",
+      sessionKind: "interactive",
+      targetMissing: true,
+      approve: plan.data.approval_token,
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+
+    const events = await readLogEvents(root);
+    expect(events.ok).toBe(true);
+    if (!events.ok) return;
+    const reconciliation = events.data.find((entry) => entry.operation_id === applied.data.operation_id);
+    expect(reconciliation?.metadata.target_missing).toBe(true);
+    expect(reconciliation?.metadata.complete_sha256).toBeUndefined();
+
+    const listed = await listSourceReviews({ vault: root });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.data.items[0]).toMatchObject({
+      raw_path: target,
+      hold_origin: "publication-hold",
+      target_missing: true,
+      identity_drift: false,
+    });
+  });
+
+  it("rejects a stale approval after the page hash changes", async () => {
+    const { root } = vault();
+    const target = "queries/stale.md";
+    const firstText = writeTypedPage(root, target, "First\n");
+    const originalOp = await writeHoldReview(root, target, completeSha256(firstText));
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Bind first",
+      sessionKind: "interactive",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+
+    writeTypedPage(root, target, "Second\n");
+    const applied = await applyPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Bind first",
+      sessionKind: "interactive",
+      approve: plan.data.approval_token,
+    });
+    expect(applied.ok).toBe(false);
+    if (!applied.ok) expect(applied.error).toBe("APPROVAL_INVALID");
+  });
+
+  it("rejects reconciling an original operation after a later different review", async () => {
+    const { root } = vault();
+    const target = "queries/superseded.md";
+    const holdHash = "a".repeat(64);
+    const originalOp = await writeHoldReview(root, target, holdHash);
+    await writeHoldReview(root, target, holdHash, {
+      occurredAt: "2026-08-17T00:30:00.000Z",
+      status: "needs-fix",
+    });
+
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Late reconciliation",
+      sessionKind: "interactive",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(false);
+    if (!plan.ok) expect(plan.error).toBe("SOURCE_HOLD_RECONCILE_DRIFT");
+  });
+
+  it("rejects non-hold and unknown operations", async () => {
+    const { root, rawPath } = vault();
+    const claimOp = operationId("source-compile-claimed", ["claim"]);
+    const claimEvent = await writeLogEvent(root, {
+      schema: "skillwiki-log-event/v1",
+      operation_id: claimOp,
+      occurred_at: "2026-08-17T00:00:00.000Z",
+      host_id: "test-host",
+      actor: "tester",
+      kind: "source-compile-claimed",
+      target: rawPath,
+      note: "claim",
+      metadata: {
+        raw_path: rawPath,
+        complete_sha256: "b".repeat(64),
+        expires_at: "2026-08-17T02:00:00.000Z",
+        turn_id: "c".repeat(64),
+        reason: "claim",
+      },
+    });
+    expect(claimEvent.ok).toBe(true);
+    const claimPlan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: claimOp,
+      status: "evidence-needed",
+      reason: "not a hold",
+      sessionKind: "interactive",
+    });
+    expect(claimPlan.ok).toBe(false);
+    if (!claimPlan.ok) expect(claimPlan.error).toBe("SOURCE_HOLD_RECONCILE_NOT_HOLD");
+
+    const plainOp = operationId("source-review", ["plain"]);
+    const plainEvent = await writeLogEvent(root, {
+      schema: "skillwiki-log-event/v1",
+      operation_id: plainOp,
+      occurred_at: "2026-08-17T00:05:00.000Z",
+      host_id: "test-host",
+      actor: "tester",
+      kind: "source-review",
+      target: "queries/plain.md",
+      note: "plain review",
+      metadata: {
+        raw_path: "queries/plain.md",
+        turn_id: "d".repeat(64),
+        status: "open",
+        reason: "plain review",
+      },
+    });
+    expect(plainEvent.ok).toBe(true);
+    const plainPlan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: plainOp,
+      status: "evidence-needed",
+      reason: "not a hold",
+      sessionKind: "interactive",
+    });
+    expect(plainPlan.ok).toBe(false);
+    if (!plainPlan.ok) expect(plainPlan.error).toBe("SOURCE_HOLD_RECONCILE_NOT_HOLD");
+
+    const unknownPlan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: "e".repeat(64),
+      status: "evidence-needed",
+      reason: "unknown",
+      sessionKind: "interactive",
+    });
+    expect(unknownPlan.ok).toBe(false);
+    if (!unknownPlan.ok) expect(unknownPlan.error).toBe("SOURCE_HOLD_RECONCILE_NOT_FOUND");
+  });
+
+  it("replays idempotently without creating a second reconciliation event", async () => {
+    const { root } = vault();
+    const target = "queries/replay.md";
+    const text = writeTypedPage(root, target);
+    const originalOp = await writeHoldReview(root, target, completeSha256(text));
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "Replay",
+      sessionKind: "interactive",
+      now: "2026-08-17T01:00:00.000Z",
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    const input = {
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed" as const,
+      reason: "Replay",
+      sessionKind: "interactive" as const,
+      approve: plan.data.approval_token,
+    };
+    const first = await applyPublicationHoldReconciliation(input);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.data.created).toBe(true);
+    const second = await applyPublicationHoldReconciliation(input);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.data.created).toBe(false);
+    expect(second.data.operation_id).toBe(first.data.operation_id);
+    expect(second.data.event_path).toBe(first.data.event_path);
+
+    const events = await readLogEvents(root);
+    expect(events.ok).toBe(true);
+    if (!events.ok) return;
+    expect(events.data.filter((entry) => entry.kind === "source-review")).toHaveLength(2);
+  });
+
+  it("requires an interactive session and a reason", async () => {
+    const { root } = vault();
+    const target = "queries/session.md";
+    const text = writeTypedPage(root, target);
+    const originalOp = await writeHoldReview(root, target, completeSha256(text));
+    const headless = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "headless",
+      sessionKind: "headless",
+    });
+    expect(headless.ok).toBe(false);
+    if (!headless.ok) expect(headless.error).toBe("SOURCE_COMPILE_SESSION_KIND");
+    const noReason = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed",
+      reason: "   ",
+      sessionKind: "interactive",
+    });
+    expect(noReason.ok).toBe(false);
+    if (!noReason.ok) expect(noReason.error).toBe("SOURCE_COMPILE_INVALID");
+  });
+
+  it("still rejects planSourceReview for typed-page paths", async () => {
+    const { root } = vault();
+    const review = await planSourceReview({
+      vault: root,
+      rawPath: "queries/held.md",
+      status: "accepted",
+      reason: "typed pages need hold reconciliation",
+      sessionKind: "interactive",
+    });
+    expect(review.ok).toBe(false);
+    if (!review.ok) expect(review.error).toBe("RAW_PATH_OUTSIDE_LAYER");
   });
 });

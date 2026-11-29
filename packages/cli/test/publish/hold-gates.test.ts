@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ExitCode } from "@skillwiki/shared";
 import { runPagePublish } from "../../src/commands/page-publish.js";
 import { runProjectPagePublish } from "../../src/commands/project-page-publish.js";
-import { runSourceReviews } from "../../src/commands/source-compile.js";
+import { runPublicationHoldReconciliation, runSourceReviews } from "../../src/commands/source-compile.js";
 import { readLogEvents } from "../../src/utils/log-events.js";
 
 const dirs: string[] = [];
@@ -232,14 +232,30 @@ describe("deterministic auto-hold review gates", () => {
     expect(reviewEvent).toBeDefined();
     expect(reviewEvent?.kind).toBe("source-review");
     expect(reviewEvent?.metadata.status).toBe("open");
+    expect(reviewEvent?.metadata.hold_origin).toBe("publication-hold");
 
-    // Assert held page appears in existing review listing
+    // Assert held page appears in existing review listing with hold diagnostics
     const reviews = await runSourceReviews({ vault });
     expect(reviews.exitCode).toBe(0);
     expect(reviews.result.ok).toBe(true);
     if (!reviews.result.ok) throw new Error("listing failed");
-    const listing = reviews.result.data as { items: Array<{ raw_path: string; status: string; typed_paths?: string[] }> };
-    expect(listing.items.some((i) => i.raw_path === "queries/invalid.md" && i.status === "open")).toBe(true);
+    const listing = reviews.result.data as {
+      items: Array<{
+        raw_path: string;
+        status: string;
+        typed_paths?: string[];
+        hold_origin?: string;
+        target_missing?: boolean;
+        identity_drift?: boolean;
+      }>;
+    };
+    expect(listing.items.some((i) =>
+      i.raw_path === "queries/invalid.md"
+      && i.status === "open"
+      && i.hold_origin === "publication-hold"
+      && i.target_missing === true
+      && i.identity_drift === false
+    )).toBe(true);
   });
 
   it("gate 2: broken-wikilink draft holds on publish --write", async () => {
@@ -492,5 +508,131 @@ Body referencing [[broken-project-link]] ^[raw/articles/source.md].
     if (!reviews.result.ok) throw new Error("listing failed");
     const listing = reviews.result.data as { items: Array<{ raw_path: string; status: string }> };
     expect(listing.items.some((i) => i.raw_path === "projects/llm-wiki/architecture/example.md" && i.status === "open")).toBe(true);
+  });
+
+  it("reconciles a held typed page once its draft content exists at the target", async () => {
+    const vault = makeVault();
+    const draftContent = schemaInvalidDraft();
+    const draft = writeDraftFile(draftContent);
+    const held = await runPagePublish({
+      vault,
+      draftPath: draft,
+      target: "queries/reconcile-existing.md",
+      write: true,
+    });
+    expect(held.result.ok).toBe(true);
+    if (!held.result.ok) throw new Error("hold publish failed");
+    const reviewEventId = (held.result.data as { review_event_id: string }).review_event_id;
+    writeFileSync(join(vault, "queries", "reconcile-existing.md"), draftContent);
+
+    const preview = await runPublicationHoldReconciliation({
+      vault,
+      originalOperationId: reviewEventId,
+      status: "evidence-needed",
+      reason: "Page content now present",
+      sessionKind: "interactive",
+    });
+    expect(preview.exitCode).toBe(ExitCode.OK);
+    expect(preview.result.ok).toBe(true);
+    if (!preview.result.ok) throw new Error("reconcile preview failed");
+    const previewData = preview.result.data as { complete_sha256?: string; approval_token: string };
+    expect(typeof previewData.complete_sha256).toBe("string");
+
+    const written = await runPublicationHoldReconciliation({
+      vault,
+      originalOperationId: reviewEventId,
+      status: "evidence-needed",
+      reason: "Page content now present",
+      sessionKind: "interactive",
+      write: true,
+      approve: previewData.approval_token,
+    });
+    expect(written.exitCode).toBe(ExitCode.OK);
+    expect(written.result.ok).toBe(true);
+
+    const reviews = await runSourceReviews({ vault });
+    expect(reviews.result.ok).toBe(true);
+    if (!reviews.result.ok) throw new Error("listing failed");
+    const listing = reviews.result.data as {
+      items: Array<{
+        raw_path: string;
+        status: string;
+        hold_origin?: string;
+        target_missing?: boolean;
+        identity_drift?: boolean;
+        reconciles_operation_id?: string;
+      }>;
+    };
+    expect(listing.items.some((i) =>
+      i.raw_path === "queries/reconcile-existing.md"
+      && i.status === "evidence-needed"
+      && i.hold_origin === "publication-hold"
+      && i.target_missing === false
+      && i.identity_drift === false
+      && i.reconciles_operation_id === reviewEventId
+    )).toBe(true);
+  });
+
+  it("reconciles a held publication to evidence-needed by its original operation id", async () => {
+    const vault = makeVault();
+    const draft = writeDraftFile(schemaInvalidDraft());
+    const held = await runPagePublish({
+      vault,
+      draftPath: draft,
+      target: "queries/reconcile.md",
+      write: true,
+    });
+    expect(held.exitCode).toBe(ExitCode.OK);
+    expect(held.result.ok).toBe(true);
+    if (!held.result.ok) throw new Error("hold publish failed");
+    const heldData = held.result.data as { held: boolean; review_event_id?: string };
+    expect(heldData.held).toBe(true);
+    const reviewEventId = heldData.review_event_id!;
+
+    const preview = await runPublicationHoldReconciliation({
+      vault,
+      originalOperationId: reviewEventId,
+      status: "evidence-needed",
+      reason: "Awaiting missing evidence",
+      sessionKind: "interactive",
+      targetMissing: true,
+    });
+    expect(preview.exitCode).toBe(ExitCode.OK);
+    expect(preview.result.ok).toBe(true);
+    if (!preview.result.ok) throw new Error("reconcile preview failed");
+    const approvalToken = (preview.result.data as { approval_token: string }).approval_token;
+
+    const written = await runPublicationHoldReconciliation({
+      vault,
+      originalOperationId: reviewEventId,
+      status: "evidence-needed",
+      reason: "Awaiting missing evidence",
+      sessionKind: "interactive",
+      targetMissing: true,
+      write: true,
+      approve: approvalToken,
+    });
+    expect(written.exitCode).toBe(ExitCode.OK);
+    expect(written.result.ok).toBe(true);
+
+    const reviews = await runSourceReviews({ vault });
+    expect(reviews.result.ok).toBe(true);
+    if (!reviews.result.ok) throw new Error("listing failed");
+    const listing = reviews.result.data as {
+      items: Array<{
+        raw_path: string;
+        status: string;
+        hold_origin?: string;
+        target_missing?: boolean;
+        reconciles_operation_id?: string;
+      }>;
+    };
+    expect(listing.items.some((i) =>
+      i.raw_path === "queries/reconcile.md"
+      && i.status === "evidence-needed"
+      && i.hold_origin === "publication-hold"
+      && i.target_missing === true
+      && i.reconciles_operation_id === reviewEventId
+    )).toBe(true);
   });
 });

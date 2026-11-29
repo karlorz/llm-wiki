@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { err, ok, type Result } from "@skillwiki/shared";
+import { err, ok, type ErrResult, type Result } from "@skillwiki/shared";
 import { completeSha256 } from "./source-dispositions.js";
 import { classifyRawPath } from "./raw-operation-policy.js";
 import { resolveExistingRegularFileInsideVault } from "./vault-path-safety.js";
@@ -18,9 +18,10 @@ export type CompileEventKind =
   | "source-compile-published"
   | "source-review";
 
-export type ReviewStatus = "open" | "accepted" | "needs-fix" | "dismissed";
+export type ReviewStatus = "open" | "accepted" | "needs-fix" | "dismissed" | "evidence-needed";
 export type CompileProjectionStatus = "none" | "compiling" | "review-open" | "review-closed";
 export type SessionKindName = "interactive" | "headless" | "goal" | "satellite";
+export type PublicationHoldOrigin = "publication-hold";
 
 export interface SourceCompileEvent {
   kind: CompileEventKind;
@@ -36,6 +37,11 @@ export interface SourceCompileEvent {
   turn_id?: string;
   typed_paths?: string[];
   status?: ReviewStatus;
+  hold_reasons?: string[];
+  hold_origin?: PublicationHoldOrigin;
+  reconciles_operation_id?: string;
+  mapped_raw_path?: string;
+  target_missing?: boolean;
 }
 
 export interface CompileState {
@@ -60,13 +66,42 @@ export interface SourceCompilePlan {
   review_operation_id?: string;
 }
 
+export interface PublicationHoldReconciliationPlan {
+  operation_id: string;
+  occurred_at: string;
+  raw_path: string;
+  original_operation_id: string;
+  original_complete_sha256?: string;
+  turn_id: string;
+  status: ReviewStatus;
+  reason: string;
+  complete_sha256?: string;
+  mapped_raw_path?: string;
+  target_missing?: boolean;
+  hold_reasons?: string[];
+  typed_paths?: string[];
+  approval_token: string;
+  write: false;
+}
+
+export interface SourceReviewListItem {
+  raw_path: string;
+  status: ReviewStatus;
+  typed_paths?: string[];
+  hold_origin?: PublicationHoldOrigin;
+  target_missing: boolean;
+  identity_drift: boolean;
+  mapped_raw_path?: string;
+  reconciles_operation_id?: string;
+}
+
 const KINDS = new Set<CompileEventKind>([
   "source-compile-claimed",
   "source-compile-released",
   "source-compile-published",
   "source-review",
 ]);
-const REVIEW_STATUSES = new Set<ReviewStatus>(["open", "accepted", "needs-fix", "dismissed"]);
+const REVIEW_STATUSES = new Set<ReviewStatus>(["open", "accepted", "needs-fix", "dismissed", "evidence-needed"]);
 
 function shaField(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -94,6 +129,18 @@ function requireReason(reason: string): Result<string> {
   const sensitive = scanSensitiveContent(trimmed);
   if (sensitive.length > 0) return err("SENSITIVE_CONTENT_DETECTED", { findings: sensitive });
   return ok(trimmed);
+}
+
+function isPublicationHoldEvent(event: SourceCompileEvent): boolean {
+  return event.kind === "source-review"
+    && (event.hold_origin === "publication-hold" || (event.hold_reasons?.length ?? 0) > 0);
+}
+
+async function hashExistingTarget(vault: string, target: string): Promise<Result<string>> {
+  const resolved = await resolveExistingRegularFileInsideVault(vault, target);
+  if (!resolved.ok) return resolved;
+  const text = await readFile(resolved.data, "utf8");
+  return ok(completeSha256(text));
 }
 
 export function parseSourceCompileEvent(event: SkillwikiLogEventV1): Result<SourceCompileEvent | null> {
@@ -132,6 +179,11 @@ export function parseSourceCompileEvent(event: SkillwikiLogEventV1): Result<Sour
     ...(shaField(metadata.turn_id) ? { turn_id: metadata.turn_id } : {}),
     ...(Array.isArray(metadata.typed_paths) ? { typed_paths: metadata.typed_paths.filter((p): p is string => typeof p === "string") } : {}),
     ...(REVIEW_STATUSES.has(metadata.status as ReviewStatus) ? { status: metadata.status as ReviewStatus } : {}),
+    ...(Array.isArray(metadata.hold_reasons) ? { hold_reasons: metadata.hold_reasons.filter((r): r is string => typeof r === "string") } : {}),
+    ...(metadata.hold_origin === "publication-hold" ? { hold_origin: "publication-hold" as const } : {}),
+    ...(shaField(metadata.reconciles_operation_id) ? { reconciles_operation_id: metadata.reconciles_operation_id } : {}),
+    ...(typeof metadata.mapped_raw_path === "string" ? { mapped_raw_path: metadata.mapped_raw_path } : {}),
+    ...(typeof metadata.target_missing === "boolean" ? { target_missing: metadata.target_missing } : {}),
   });
 }
 
@@ -578,6 +630,181 @@ export async function applySourceReview(input: {
   return ok({ event_path: event.data.path, operation_id: planned.data.operation_id, created: event.data.created });
 }
 
+export async function planPublicationHoldReconciliation(input: {
+  vault: string;
+  originalOperationId: string;
+  status: ReviewStatus;
+  reason: string;
+  sessionKind: SessionKindName;
+  mappedTarget?: string;
+  targetMissing?: boolean;
+  actor?: string;
+  hostId?: string;
+  now?: string;
+}): Promise<Result<PublicationHoldReconciliationPlan>> {
+  const interactive = requireInteractive(input.sessionKind);
+  if (!interactive.ok) return interactive;
+  const reason = requireReason(input.reason);
+  if (!reason.ok) return reason;
+  if (!REVIEW_STATUSES.has(input.status)) return err("SOURCE_COMPILE_INVALID", { field: "status" });
+
+  const events = await readSourceCompileEvents(input.vault);
+  if (!events.ok) return events;
+  const original = events.data.find((event) => event.operation_id === input.originalOperationId);
+  if (!original) return err("SOURCE_HOLD_RECONCILE_NOT_FOUND", { operation_id: input.originalOperationId });
+  if (!isPublicationHoldEvent(original)) {
+    return err("SOURCE_HOLD_RECONCILE_NOT_HOLD", {
+      operation_id: original.operation_id,
+      kind: original.kind,
+      message: "operation is not a publication-hold source-review event",
+    });
+  }
+  const turnId = original.turn_id;
+  if (!turnId) {
+    return err("SOURCE_HOLD_RECONCILE_NOT_HOLD", { operation_id: original.operation_id, message: "hold event has no turn identity" });
+  }
+
+  const mappedTarget = input.mappedTarget?.replaceAll("\\", "/").trim();
+  let currentHash: string | undefined;
+  let targetMissing = false;
+  let missingTargetError: ErrResult | null = null;
+  if (mappedTarget) {
+    if (!TYPED_PAGE_PATH.test(mappedTarget) || mappedTarget.split("/").includes("..")) {
+      return err("SOURCE_HOLD_RECONCILE_TARGET_INVALID", { path: mappedTarget, message: "mapped target must be a typed page path" });
+    }
+    const hashed = await hashExistingTarget(input.vault, mappedTarget);
+    if (!hashed.ok) {
+      if (hashed.error === "FILE_NOT_FOUND") {
+        return err("SOURCE_HOLD_RECONCILE_TARGET_INVALID", { path: mappedTarget, message: "mapped target does not exist" });
+      }
+      return hashed;
+    }
+    currentHash = hashed.data;
+  } else {
+    const hashed = await hashExistingTarget(input.vault, original.raw_path);
+    if (hashed.ok) {
+      currentHash = hashed.data;
+    } else if (hashed.error === "FILE_NOT_FOUND") {
+      if (input.targetMissing === true) {
+        targetMissing = true;
+      } else {
+        missingTargetError = err("SOURCE_HOLD_RECONCILE_TARGET_MISSING", {
+          path: original.raw_path,
+          message: "hold target is missing; pass --target-missing or --mapped-target",
+        });
+      }
+    } else {
+      return hashed;
+    }
+  }
+
+  const occurredAt = input.now ?? new Date().toISOString();
+  const operation_id = operationId("publication-hold-reconciliation", [
+    original.operation_id,
+    input.status,
+    reason.data,
+    mappedTarget ?? "",
+    currentHash ?? "missing",
+    occurredAt,
+  ]);
+
+  const drift = events.data.find((event) =>
+    event.kind === "source-review"
+    && event.raw_path === original.raw_path
+    && event.occurred_at > original.occurred_at
+    && event.operation_id !== operation_id
+  );
+  if (drift) {
+    return err("SOURCE_HOLD_RECONCILE_DRIFT", {
+      path: original.raw_path,
+      operation_id: drift.operation_id,
+      occurred_at: drift.occurred_at,
+      message: "a later review event superseded this hold",
+    });
+  }
+  if (missingTargetError) return missingTargetError;
+
+  const base = {
+    operation_id,
+    occurred_at: occurredAt,
+    raw_path: original.raw_path,
+    original_operation_id: original.operation_id,
+    turn_id: turnId,
+    ...(original.complete_sha256 ? { original_complete_sha256: original.complete_sha256 } : {}),
+    status: input.status,
+    reason: reason.data,
+    ...(mappedTarget ? { mapped_raw_path: mappedTarget } : {}),
+    ...(currentHash ? { complete_sha256: currentHash } : { target_missing: true }),
+    contract: "publication-hold-reconciliation/v1",
+  };
+
+  return ok({
+    operation_id,
+    occurred_at: occurredAt,
+    raw_path: original.raw_path,
+    original_operation_id: original.operation_id,
+    ...(original.complete_sha256 ? { original_complete_sha256: original.complete_sha256 } : {}),
+    turn_id: turnId,
+    status: input.status,
+    reason: reason.data,
+    ...(currentHash ? { complete_sha256: currentHash } : {}),
+    ...(mappedTarget ? { mapped_raw_path: mappedTarget } : {}),
+    ...(targetMissing ? { target_missing: true } : {}),
+    ...(original.hold_reasons ? { hold_reasons: [...original.hold_reasons] } : {}),
+    ...(original.typed_paths ? { typed_paths: [...original.typed_paths] } : {}),
+    approval_token: encodeSourceActionApproval(base),
+    write: false,
+  });
+}
+
+export async function applyPublicationHoldReconciliation(input: {
+  vault: string;
+  originalOperationId: string;
+  status: ReviewStatus;
+  reason: string;
+  sessionKind: SessionKindName;
+  mappedTarget?: string;
+  targetMissing?: boolean;
+  actor?: string;
+  hostId?: string;
+  approve: string;
+}): Promise<Result<{ event_path: string; operation_id: string; created: boolean }>> {
+  const decoded = decodeSourceActionApproval(input.approve);
+  if (!decoded.ok) return decoded;
+  const occurredAt = typeof decoded.data.occurred_at === "string" ? decoded.data.occurred_at : undefined;
+  const planned = await planPublicationHoldReconciliation({ ...input, now: occurredAt });
+  if (!planned.ok) return planned;
+  if (planned.data.approval_token !== input.approve) {
+    return err("APPROVAL_INVALID", { message: "publication hold reconciliation approval does not match live state" });
+  }
+  const event = await writeLogEvent(input.vault, {
+    schema: "skillwiki-log-event/v1",
+    operation_id: planned.data.operation_id,
+    occurred_at: planned.data.occurred_at,
+    host_id: input.hostId ?? "local",
+    actor: input.actor ?? "skillwiki-cli",
+    kind: "source-review",
+    target: planned.data.raw_path,
+    note: planned.data.reason,
+    metadata: {
+      raw_path: planned.data.raw_path,
+      turn_id: planned.data.turn_id,
+      status: planned.data.status,
+      reason: planned.data.reason,
+      hold_origin: "publication-hold",
+      reconciles_operation_id: planned.data.original_operation_id,
+      ...(planned.data.original_complete_sha256 ? { original_complete_sha256: planned.data.original_complete_sha256 } : {}),
+      ...(planned.data.complete_sha256 ? { complete_sha256: planned.data.complete_sha256 } : {}),
+      ...(planned.data.mapped_raw_path ? { mapped_raw_path: planned.data.mapped_raw_path } : {}),
+      ...(planned.data.target_missing ? { target_missing: true } : {}),
+      ...(planned.data.hold_reasons ? { hold_reasons: planned.data.hold_reasons } : {}),
+      ...(planned.data.typed_paths ? { typed_paths: planned.data.typed_paths } : {}),
+    },
+  });
+  if (!event.ok) return event;
+  return ok({ event_path: event.data.path, operation_id: planned.data.operation_id, created: event.data.created });
+}
+
 export async function listCompileStatus(input: { vault: string; now?: string }): Promise<Result<{ items: Array<{ raw_path: string; status: CompileProjectionStatus; identityMismatch: boolean }> }>> {
   const inventory = await inventorySources({ vault: input.vault });
   if (!inventory.output) return err("SOURCE_COMPILE_INVENTORY_FAILED", { cause: inventory.error });
@@ -602,7 +829,7 @@ export async function listCompileStatus(input: { vault: string; now?: string }):
   return ok({ items });
 }
 
-export async function listSourceReviews(input: { vault: string; now?: string }): Promise<Result<{ items: Array<{ raw_path: string; status: ReviewStatus; typed_paths?: string[] }> }>> {
+export async function listSourceReviews(input: { vault: string; now?: string }): Promise<Result<{ items: SourceReviewListItem[] }>> {
   const events = await readSourceCompileEvents(input.vault);
   if (!events.ok) return events;
   const now = input.now ?? new Date().toISOString();
@@ -612,12 +839,33 @@ export async function listSourceReviews(input: { vault: string; now?: string }):
     list.push(event);
     byPath.set(event.raw_path, list);
   }
-  const items: Array<{ raw_path: string; status: ReviewStatus; typed_paths?: string[] }> = [];
+  const items: SourceReviewListItem[] = [];
   for (const [rawPath, pathEvents] of byPath) {
     const latestSha = [...pathEvents].reverse().find((event) => event.complete_sha256)?.complete_sha256 ?? "0".repeat(64);
     const state = effectiveCompileState({ events: pathEvents, rawPath, completeSha256: latestSha, now });
-    if (state.status !== "review-open" || !state.review?.status) continue;
-    items.push({ raw_path: rawPath, status: state.review.status, typed_paths: state.review.typed_paths });
+    const review = state.review;
+    if (state.status !== "review-open" || !review?.status) continue;
+    const effectiveTarget = review.mapped_raw_path ?? rawPath;
+    let targetMissing = false;
+    let identityDrift = false;
+    const resolved = await resolveExistingRegularFileInsideVault(input.vault, effectiveTarget);
+    if (!resolved.ok) {
+      targetMissing = resolved.error === "FILE_NOT_FOUND";
+    } else if (review.complete_sha256) {
+      const text = await readFile(resolved.data, "utf8");
+      identityDrift = completeSha256(text) !== review.complete_sha256;
+    }
+    const holdOrigin = review.hold_origin ?? ((review.hold_reasons?.length ?? 0) > 0 ? "publication-hold" : undefined);
+    items.push({
+      raw_path: rawPath,
+      status: review.status,
+      ...(review.typed_paths ? { typed_paths: review.typed_paths } : {}),
+      ...(holdOrigin ? { hold_origin: holdOrigin } : {}),
+      target_missing: targetMissing,
+      identity_drift: identityDrift,
+      ...(review.mapped_raw_path ? { mapped_raw_path: review.mapped_raw_path } : {}),
+      ...(review.reconciles_operation_id ? { reconciles_operation_id: review.reconciles_operation_id } : {}),
+    });
   }
   return ok({ items });
 }

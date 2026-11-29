@@ -202,6 +202,7 @@ export async function emitPublicationHoldReviewEvent(input: {
       status: "open",
       typed_paths: [input.prepared.target],
       reason,
+      hold_origin: "publication-hold",
       hold_reasons: [...input.holdReasons],
     },
   });

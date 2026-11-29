@@ -83,6 +83,7 @@ import { runSourcesPending } from "./commands/sources.js";
 import { runSourcesSkipped } from "./commands/sources-skipped.js";
 import { runSourceDisposition } from "./commands/source-disposition.js";
 import {
+  runPublicationHoldReconciliation,
   runSourceCompileClaim,
   runSourceCompilePublished,
   runSourceCompileRelease,
@@ -531,7 +532,7 @@ compileCmd
 sourcesCmd
   .command("review <raw-path> [vault]")
   .description("record a post-compile review decision for one compile turn")
-  .requiredOption("--status <status>", "open, accepted, needs-fix, or dismissed")
+  .requiredOption("--status <status>", "open, accepted, needs-fix, dismissed, or evidence-needed")
   .requiredOption("--reason <text>", "review reason")
   .option("--write", "write the approved review event")
   .option("--approve <token>", "approve the exact state-bound review plan")
@@ -564,8 +565,50 @@ sourcesCmd
   });
 
 sourcesCmd
+  .command("hold-reconcile [vault]")
+  .description("reconcile a publication-hold review by its original operation id")
+  .requiredOption("--operation-id <id>", "original publication-hold source-review operation id")
+  .requiredOption("--status <status>", "open, accepted, needs-fix, dismissed, or evidence-needed")
+  .requiredOption("--reason <text>", "reconciliation reason")
+  .option("--mapped-target <typed-path>", "explicit typed page path for a missing or renamed hold target")
+  .option("--target-missing", "acknowledge that the original hold target is missing", false)
+  .option("--write", "write the approved reconciliation event")
+  .option("--approve <token>", "approve the exact state-bound reconciliation plan")
+  .option("--wiki <name>", "wiki profile name")
+  .action(async (vault, opts) => {
+    const v = await resolveVaultArg(vault, opts.wiki);
+    if (!v.ok) emit({ exitCode: v.exitCode, result: v.payload });
+    else if (!opts.write) emit(await runPublicationHoldReconciliation({
+      vault: v.vault,
+      originalOperationId: opts.operationId,
+      status: opts.status,
+      reason: opts.reason,
+      sessionKind: cliSessionKind(),
+      mappedTarget: opts.mappedTarget,
+      targetMissing: opts.targetMissing,
+      write: false,
+    }), v.vault, { postCommit: false });
+    else return emitManagedVaultWrite(
+      v.vault,
+      "sources hold-reconcile",
+      () => runPublicationHoldReconciliation({
+        vault: v.vault,
+        originalOperationId: opts.operationId,
+        status: opts.status,
+        reason: opts.reason,
+        sessionKind: cliSessionKind(),
+        mappedTarget: opts.mappedTarget,
+        targetMissing: opts.targetMissing,
+        write: true,
+        approve: opts.approve,
+      }),
+      { allowImmutableRecord: true },
+    );
+  });
+
+sourcesCmd
   .command("reviews [vault]")
-  .description("list open or needs-fix compile reviews")
+  .description("list open, needs-fix, or evidence-needed reviews")
   .option("--wiki <name>", "wiki profile name")
   .action(async (vault, opts) => {
     const v = await resolveVaultArg(vault, opts.wiki);
