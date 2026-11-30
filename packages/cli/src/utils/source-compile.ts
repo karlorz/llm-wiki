@@ -568,6 +568,15 @@ export async function planSourceReview(input: {
   if (!turnId) return err("SOURCE_COMPILE_REVIEW_MISSING", { path: input.rawPath });
   const occurredAt = input.now ?? new Date().toISOString();
   const operation_id = operationId("source-review", [input.rawPath, turnId, input.status, reason.data, occurredAt]);
+  const predecessor = ctx.data.events.filter((event) => event.raw_path === input.rawPath && event.operation_id !== operation_id).at(-1);
+  if (predecessor && occurredAt <= predecessor.occurred_at) {
+    return err("SOURCE_COMPILE_REVIEW_DRIFT", {
+      path: input.rawPath,
+      operation_id: predecessor.operation_id,
+      occurred_at: predecessor.occurred_at,
+      message: "review timestamp must follow the latest source event",
+    });
+  }
   const typedPaths = ctx.data.state.review?.typed_paths ?? ctx.data.state.published?.typed_paths;
   const base = {
     operation_id,
@@ -576,7 +585,8 @@ export async function planSourceReview(input: {
     complete_sha256: ctx.data.completeHash,
     turn_id: turnId,
     status: input.status,
-    contract: "source-review/v1",
+    contract: "source-review/v2",
+    predecessor_operation_id: predecessor?.operation_id,
     reason: reason.data,
   };
   return ok({

@@ -23,6 +23,10 @@ import {
 import { completeSha256 } from "../../src/utils/source-dispositions.js";
 import { applySourceDisposition, planSourceDisposition } from "../../src/utils/source-dispositions.js";
 import { operationId } from "../../src/utils/operation-id.js";
+import { ok } from "@skillwiki/shared";
+import { runManagedWriteTransaction } from "../../src/utils/managed-write-preflight.js";
+import { runPublicationHoldReconciliation, runSourceReview } from "../../src/commands/source-compile.js";
+import { decodeSourceActionApproval, encodeSourceActionApproval } from "../../src/utils/source-action-approval.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -570,6 +574,120 @@ describe("source compile plan/apply", () => {
       sessionKind: "interactive",
     });
     expect(bad.ok).toBe(false);
+  });
+});
+
+describe("managed review concurrency", () => {
+  it.each(["hold", "ordinary"] as const)("excludes a concurrent %s writer and rejects its stale approval on retry", async (kind) => {
+    const { root, rawPath, text } = vault();
+    const target = kind === "hold" ? "queries/concurrent.md" : rawPath;
+    const body = kind === "hold" ? writeTypedPage(root, target) : text;
+    const originalOp = await writeHoldReview(root, target, completeSha256(body));
+    const common = { vault: root, sessionKind: "interactive" as const };
+    const firstInput = { ...common, originalOperationId: originalOp, rawPath: target, status: "evidence-needed" as const, reason: "First writer" };
+    const secondInput = { ...firstInput, status: "accepted" as const, reason: "Second writer" };
+    const planner = kind === "hold" ? planPublicationHoldReconciliation : planSourceReview;
+    const firstPlan = await planner({ ...firstInput, now: "2026-08-17T01:00:00.000Z" });
+    const secondPlan = await planner({ ...secondInput, now: "2026-08-17T02:00:00.000Z" });
+    if (!firstPlan.ok || !secondPlan.ok) throw new Error("preview failed");
+    const run = kind === "hold" ? runPublicationHoldReconciliation : runSourceReview;
+    const command = kind === "hold" ? "sources hold-reconcile" : "sources review";
+    const preflight = async () => ({ exitCode: 0, result: ok({ mode: "standalone" as const, mutation_vault: root, git_vault: null, base_oid: null, converged: false, convergence_source: "single-path" as const }) });
+    const deps = {
+      converge: async () => { throw new Error("unexpected convergence"); },
+      syncPeers: () => ({ exitCode: 0, result: ok({ locks: [], stashes: [], stash_audit: [], managed_writers: { count: 0, kinds: [], blocking: false }, blocking: false, humanHint: "no peers" }) }),
+    };
+    let release!: () => void;
+    let entered!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    let secondEntered = false;
+    const first = runManagedWriteTransaction({ vault: root, command, allowImmutableRecord: true, preflight, mutate: async () => {
+      entered();
+      await blocked;
+      return run({ ...firstInput, write: true, approve: firstPlan.data.approval_token });
+    } }, deps);
+    await ready;
+    let second;
+    try {
+      second = await runManagedWriteTransaction({ vault: root, command, allowImmutableRecord: true, preflight, mutate: async () => {
+        secondEntered = true;
+        return run({ ...secondInput, write: true, approve: secondPlan.data.approval_token });
+      } }, deps);
+    } finally {
+      release();
+    }
+    const firstResult = await first;
+    expect(firstResult.result.ok).toBe(true);
+    expect(second.result).toMatchObject({ ok: false, error: "SYNC_LOCK_HELD" });
+    expect(secondEntered).toBe(false);
+    const retry = await runManagedWriteTransaction({ vault: root, command, allowImmutableRecord: true, preflight, mutate: async () => run({ ...secondInput, write: true, approve: secondPlan.data.approval_token }) }, deps);
+    expect(retry.result).toMatchObject({ ok: false, error: kind === "hold" ? "SOURCE_HOLD_RECONCILE_DRIFT" : "APPROVAL_INVALID" });
+    const events = await readLogEvents(root);
+    expect(events.ok && events.data).toHaveLength(2);
+    const listed = await listSourceReviews({ vault: root });
+    expect(listed.ok && listed.data.items[0]?.status).toBe("evidence-needed");
+  });
+});
+
+describe("ordinary review approval safety", () => {
+  it("requires a fresh preview for legacy v1 approval tokens", async () => {
+    const { root, rawPath, text } = vault();
+    const predecessor = await writeHoldReview(root, rawPath, completeSha256(text));
+    const input = { vault: root, rawPath, status: "accepted" as const, reason: "Verified", sessionKind: "interactive" as const };
+    const plan = await planSourceReview({ ...input, now: "2026-08-17T01:00:00.000Z" });
+    if (!plan.ok) throw new Error(plan.error);
+    const decoded = decodeSourceActionApproval(plan.data.approval_token);
+    if (!decoded.ok) throw new Error(decoded.error);
+    expect(decoded.data).toMatchObject({ contract: "source-review/v2", predecessor_operation_id: predecessor });
+    const { predecessor_operation_id: _predecessor, ...legacy } = decoded.data;
+    const rejected = await applySourceReview({ ...input, approve: encodeSourceActionApproval({ ...legacy, contract: "source-review/v1" }) });
+    expect(rejected).toMatchObject({ ok: false, error: "APPROVAL_INVALID" });
+    const events = await readLogEvents(root);
+    expect(events.ok && events.data).toHaveLength(1);
+  });
+
+  it("rejects an approval after a competing review on the same turn", async () => {
+    const { root, rawPath, text } = vault();
+    await writeHoldReview(root, rawPath, completeSha256(text));
+    const input = { vault: root, rawPath, status: "accepted" as const, reason: "Verified", sessionKind: "interactive" as const };
+    const stale = await planSourceReview({ ...input, now: "2026-08-17T02:00:00.000Z" });
+    if (!stale.ok) throw new Error(stale.error);
+    const competing = { ...input, status: "needs-fix" as const, reason: "Corrections needed" };
+    const plan = await planSourceReview({ ...competing, now: "2026-08-17T01:00:00.000Z" });
+    if (!plan.ok) throw new Error(plan.error);
+    const applied = await applySourceReview({ ...competing, approve: plan.data.approval_token });
+    if (!applied.ok) throw new Error(applied.error);
+    const rejected = await applySourceReview({ ...input, approve: stale.data.approval_token });
+    expect(rejected).toMatchObject({ ok: false, error: "APPROVAL_INVALID" });
+    const events = await readLogEvents(root);
+    expect(events.ok && events.data).toHaveLength(2);
+  });
+
+  it.each(["2026-08-16T23:59:59.000Z", "2026-08-17T00:00:00.000Z"])("rejects a review dated %s before or at its predecessor", async (now) => {
+    const { root, rawPath, text } = vault();
+    await writeHoldReview(root, rawPath, completeSha256(text));
+    const plan = await planSourceReview({ vault: root, rawPath, status: "accepted", reason: "Verified", sessionKind: "interactive", now });
+    expect(plan).toMatchObject({ ok: false, error: "SOURCE_COMPILE_REVIEW_DRIFT", detail: { occurred_at: "2026-08-17T00:00:00.000Z" } });
+  });
+
+  it("replays the latest review idempotently and rejects replay after a successor", async () => {
+    const { root, rawPath, text } = vault();
+    await writeHoldReview(root, rawPath, completeSha256(text));
+    const input = { vault: root, rawPath, status: "evidence-needed" as const, reason: "Pending", sessionKind: "interactive" as const };
+    const plan = await planSourceReview({ ...input, now: "2026-08-17T01:00:00.000Z" });
+    if (!plan.ok) throw new Error(plan.error);
+    const first = await applySourceReview({ ...input, approve: plan.data.approval_token });
+    expect(first.ok && first.data.created).toBe(true);
+    const replay = await applySourceReview({ ...input, approve: plan.data.approval_token });
+    expect(replay.ok && replay.data.created).toBe(false);
+    const next = { ...input, status: "accepted" as const, reason: "Resolved" };
+    const nextPlan = await planSourceReview({ ...next, now: "2026-08-17T02:00:00.000Z" });
+    if (!nextPlan.ok) throw new Error(nextPlan.error);
+    const applied = await applySourceReview({ ...next, approve: nextPlan.data.approval_token });
+    expect(applied.ok).toBe(true);
+    const oldReplay = await applySourceReview({ ...input, approve: plan.data.approval_token });
+    expect(oldReplay).toMatchObject({ ok: false, error: "SOURCE_COMPILE_REVIEW_DRIFT" });
   });
 });
 

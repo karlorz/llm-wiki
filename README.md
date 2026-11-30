@@ -227,6 +227,14 @@ transition timestamp must follow the referenced event. `SOURCE_HOLD_RECONCILE_DR
 requires inspecting competing review events or correcting a lagging host clock
 before previewing again.
 
+Ordinary `sources review` approvals bind the latest preceding source event.
+A competing event invalidates the approval; obtain a fresh preview. If the
+host clock trails the event timestamp reported by `SOURCE_COMPILE_REVIEW_DRIFT`,
+correct the clock before previewing again. Existing
+`source-review/v1` preview tokens need a fresh preview for the v2 contract.
+The managed CLI write transaction holds its vault lock across revalidation and
+append; direct apply helpers require the caller to provide that transaction.
+
 Raw evidence is immutable after capture. The CLI may create new captures and,
 through attended state-bound workflows, preserve-move exact bytes within
 `raw/`; it never rewrites raw content/frontmatter. `raw/assets/**` is a flexible
