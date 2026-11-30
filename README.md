@@ -167,6 +167,7 @@ node packages/cli/dist/cli.js --help | awk '/^Commands:/{listed=1; next} listed 
 | `fetch-guard <url>` | URL preflight (Layer 1 security). |
 | `query <text>` | Score typed pages; `--include-pending` adds a separate unranked pending-evidence channel. |
 | `sources pending <vault>` | List captured articles/papers not yet integrated into typed knowledge. |
+| `sources hold-reconcile [vault]` | Preview/attended-apply a publication-hold disposition using the latest review event identity. |
 | `sources disposition <raw-path>` | Record append-only editorial status for one exact active raw source. |
 | `sources dispose <raw-path>` | Preview/attended-apply exceptional permanent disposal for one exact raw object. |
 | `graph` | Wikilink adjacency + Adamic-Adar table. |
@@ -218,6 +219,13 @@ All subcommands emit JSON by default. Pass `--human` for terminal output.
 `tag reconcile` and `page publish` default to dry-run; add `--write` only after
 their preview succeeds. `page publish` is the required write path for new or
 updated typed knowledge pages.
+
+For a later `sources hold-reconcile` transition, pass the preceding
+reconciliation's returned operation id to `--operation-id`, repeat any
+`--mapped-target` or `--target-missing`, and obtain a fresh approval. The
+transition timestamp must follow the referenced event. `SOURCE_HOLD_RECONCILE_DRIFT`
+requires inspecting competing review events or correcting a lagging host clock
+before previewing again.
 
 Raw evidence is immutable after capture. The CLI may create new captures and,
 through attended state-bound workflows, preserve-move exact bytes within

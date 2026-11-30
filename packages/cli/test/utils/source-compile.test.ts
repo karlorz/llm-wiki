@@ -643,6 +643,137 @@ describe("publication hold reconciliation", () => {
     });
   });
 
+  it.each(["open", "needs-fix", "accepted", "dismissed"] as const)("transitions evidence-needed to %s using the latest reconciliation identity", async (status) => {
+    const { root } = vault();
+    const target = "queries/lifecycle-original.md";
+    const mappedTarget = "queries/lifecycle-current.md";
+    const text = writeTypedPage(root, mappedTarget);
+    const originalOp = await writeHoldReview(root, target, "a".repeat(64));
+    const firstInput = {
+      vault: root,
+      originalOperationId: originalOp,
+      status: "evidence-needed" as const,
+      reason: "Target mapped; evidence pending",
+      sessionKind: "interactive" as const,
+      mappedTarget,
+    };
+    const firstPlan = await planPublicationHoldReconciliation({ ...firstInput, now: "2026-08-17T01:00:00.000Z" });
+    if (!firstPlan.ok) throw new Error(firstPlan.error);
+    const first = await applyPublicationHoldReconciliation({ ...firstInput, approve: firstPlan.data.approval_token });
+    if (!first.ok) throw new Error(first.error);
+
+    const nextInput = {
+      ...firstInput,
+      originalOperationId: first.data.operation_id,
+      status,
+      reason: "Evidence reviewed",
+    };
+    const nextPlan = await planPublicationHoldReconciliation({ ...nextInput, now: "2026-08-17T02:00:00.000Z" });
+    expect(nextPlan.ok).toBe(true);
+    if (!nextPlan.ok) return;
+    expect(nextPlan.data.turn_id).toBe(firstPlan.data.turn_id);
+    const next = await applyPublicationHoldReconciliation({ ...nextInput, approve: nextPlan.data.approval_token });
+    expect(next.ok).toBe(true);
+    if (!next.ok) return;
+    const replay = await applyPublicationHoldReconciliation({ ...nextInput, approve: nextPlan.data.approval_token });
+    expect(replay.ok && replay.data.created).toBe(false);
+
+    const oldReplay = await applyPublicationHoldReconciliation({ ...firstInput, approve: firstPlan.data.approval_token });
+    expect(oldReplay.ok).toBe(false);
+    if (!oldReplay.ok) expect(oldReplay.error).toBe("SOURCE_HOLD_RECONCILE_DRIFT");
+
+    const events = await readLogEvents(root);
+    if (!events.ok) throw new Error(events.error);
+    expect(events.data).toHaveLength(3);
+    expect(events.data.find((entry) => entry.operation_id === next.data.operation_id)?.metadata).toMatchObject({
+      reconciles_operation_id: first.data.operation_id,
+      turn_id: firstPlan.data.turn_id,
+      mapped_raw_path: mappedTarget,
+      complete_sha256: completeSha256(text),
+      status,
+    });
+    const listed = await listSourceReviews({ vault: root });
+    if (!listed.ok) throw new Error(listed.error);
+    if (status === "accepted" || status === "dismissed") {
+      expect(listed.data.items).toEqual([]);
+    } else {
+      expect(listed.data.items).toEqual([expect.objectContaining({ status, target_missing: false, identity_drift: false })]);
+    }
+  });
+
+  it.each(["2026-08-16T23:59:59.000Z", "2026-08-17T00:00:00.000Z"])("rejects a transition timestamp %s that does not follow its predecessor", async (now) => {
+    const { root } = vault();
+    const target = "queries/chronology.md";
+    const text = writeTypedPage(root, target);
+    const originalOp = await writeHoldReview(root, target, completeSha256(text));
+    const plan = await planPublicationHoldReconciliation({
+      vault: root,
+      originalOperationId: originalOp,
+      status: "accepted",
+      reason: "Verified",
+      sessionKind: "interactive",
+      now,
+    });
+    expect(plan.ok).toBe(false);
+    if (!plan.ok) expect(plan.error).toBe("SOURCE_HOLD_RECONCILE_DRIFT");
+    const events = await readLogEvents(root);
+    expect(events.ok && events.data).toHaveLength(1);
+  });
+
+  it("rejects an approval superseded by another review at the predecessor timestamp", async () => {
+    const { root } = vault();
+    const target = "queries/equal-timestamp.md";
+    const text = writeTypedPage(root, target);
+    const originalOp = await writeHoldReview(root, target, completeSha256(text));
+    const input = { vault: root, originalOperationId: originalOp, status: "accepted" as const, reason: "Verified", sessionKind: "interactive" as const };
+    const plan = await planPublicationHoldReconciliation({ ...input, now: "2026-08-17T01:00:00.000Z" });
+    if (!plan.ok) throw new Error(plan.error);
+    const competing = await writeLogEvent(root, event({
+      operation_id: "f".repeat(64),
+      kind: "source-review",
+      target,
+      metadata: {
+        raw_path: target,
+        complete_sha256: completeSha256(text),
+        turn_id: plan.data.turn_id,
+        status: "needs-fix",
+        reason: "Competing correction",
+        hold_origin: "publication-hold",
+      },
+    }));
+    if (!competing.ok) throw new Error(competing.error);
+    const applied = await applyPublicationHoldReconciliation({ ...input, approve: plan.data.approval_token });
+    expect(applied.ok).toBe(false);
+    if (!applied.ok) expect(applied.error).toBe("SOURCE_HOLD_RECONCILE_DRIFT");
+    const events = await readLogEvents(root);
+    expect(events.ok && events.data).toHaveLength(2);
+  });
+
+  it("rejects a stale transition approval after a competing reconciliation", async () => {
+    const { root } = vault();
+    const target = "queries/competing.md";
+    const text = writeTypedPage(root, target);
+    const originalOp = await writeHoldReview(root, target, completeSha256(text));
+    const input = { vault: root, originalOperationId: originalOp, status: "evidence-needed" as const, reason: "Pending", sessionKind: "interactive" as const };
+    const pending = await planPublicationHoldReconciliation({ ...input, now: "2026-08-17T01:00:00.000Z" });
+    if (!pending.ok) throw new Error(pending.error);
+    const first = await applyPublicationHoldReconciliation({ ...input, approve: pending.data.approval_token });
+    if (!first.ok) throw new Error(first.error);
+    const transition = { ...input, originalOperationId: first.data.operation_id, status: "accepted" as const, reason: "Verified" };
+    const stale = await planPublicationHoldReconciliation({ ...transition, now: "2026-08-17T02:00:00.000Z" });
+    if (!stale.ok) throw new Error(stale.error);
+    const competing = { ...transition, status: "needs-fix" as const, reason: "Further corrections" };
+    const competingPlan = await planPublicationHoldReconciliation({ ...competing, now: "2026-08-17T01:30:00.000Z" });
+    if (!competingPlan.ok) throw new Error(competingPlan.error);
+    const applied = await applyPublicationHoldReconciliation({ ...competing, approve: competingPlan.data.approval_token });
+    if (!applied.ok) throw new Error(applied.error);
+    const rejected = await applyPublicationHoldReconciliation({ ...transition, approve: stale.data.approval_token });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error).toBe("SOURCE_HOLD_RECONCILE_DRIFT");
+    const listed = await listSourceReviews({ vault: root });
+    expect(listed.ok && listed.data.items[0]?.status).toBe("needs-fix");
+  });
+
   it("reports hash drift before reconciliation and clears it after binding the current hash", async () => {
     const { root } = vault();
     const target = "queries/drift-hash.md";

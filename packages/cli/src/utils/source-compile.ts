@@ -699,6 +699,13 @@ export async function planPublicationHoldReconciliation(input: {
   }
 
   const occurredAt = input.now ?? new Date().toISOString();
+  if (occurredAt <= original.occurred_at) {
+    return err("SOURCE_HOLD_RECONCILE_DRIFT", {
+      operation_id: original.operation_id,
+      occurred_at: original.occurred_at,
+      message: "reconciliation timestamp must follow the referenced review event",
+    });
+  }
   const operation_id = operationId("publication-hold-reconciliation", [
     original.operation_id,
     input.status,
@@ -711,7 +718,8 @@ export async function planPublicationHoldReconciliation(input: {
   const drift = events.data.find((event) =>
     event.kind === "source-review"
     && event.raw_path === original.raw_path
-    && event.occurred_at > original.occurred_at
+    && event.operation_id !== original.operation_id
+    && event.occurred_at >= original.occurred_at
     && event.operation_id !== operation_id
   );
   if (drift) {

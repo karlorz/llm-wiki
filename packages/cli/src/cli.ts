@@ -566,8 +566,8 @@ sourcesCmd
 
 sourcesCmd
   .command("hold-reconcile [vault]")
-  .description("reconcile a publication-hold review by its original operation id")
-  .requiredOption("--operation-id <id>", "original publication-hold source-review operation id")
+  .description("reconcile a publication-hold review by its latest review operation id")
+  .requiredOption("--operation-id <id>", "latest publication-hold source-review operation id (including a prior reconciliation)")
   .requiredOption("--status <status>", "open, accepted, needs-fix, dismissed, or evidence-needed")
   .requiredOption("--reason <text>", "reconciliation reason")
   .option("--mapped-target <typed-path>", "explicit typed page path for a missing or renamed hold target")
