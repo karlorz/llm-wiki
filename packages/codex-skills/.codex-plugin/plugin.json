@@ -1,6 +1,6 @@
 {
   "name": "skillwiki",
-  "version": "0.10.134",
+  "version": "0.10.135",
   "description": "Project-aware knowledge base for Codex with 22 prompt-only skills and direct HTTP MCP using an operator-provided bearer.",
   "author": {
     "name": "karlorz",

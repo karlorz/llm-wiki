@@ -25,6 +25,49 @@ export interface RenderRootIndexInput {
   currentText?: string;
 }
 
+function indexTitle(title: string): string {
+  return title.replace(/[\r\n]+/g, " ").replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/\[/g, "&#91;").replace(/\]/g, "&#93;");
+}
+
+/** Update one canonical entry without deriving unrelated entries from a mirror. */
+export function renderRootIndexEntry(
+  currentText: string,
+  entry: RootIndexEntry,
+): Result<{ text: string }> {
+  if (!currentText) {
+    currentText = `# Vault Index\n\n${ROOT_INDEX_SECTION_ORDER.map((section) => `## ${section}\n`).join("\n")}\n${UNMANAGED_START}\n${UNMANAGED_END}\n`;
+  }
+  const unmanaged = extractUnmanaged(currentText);
+  if (!unmanaged.ok) return unmanaged;
+  const boundary = currentText.indexOf(UNMANAGED_START);
+  const generated = boundary < 0 ? currentText : currentText.slice(0, boundary);
+  const suffix = boundary < 0 ? "" : currentText.slice(boundary);
+  const newline = currentText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = generated.split(/\r?\n/);
+  const matchesTarget = (line: string): boolean => {
+    const match = /^- \[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/.exec(line);
+    return match?.[1]?.replace(/\.md$/, "") === entry.target;
+  };
+  const firstMatch = lines.findIndex(matchesTarget);
+  const retained = lines.filter((line) => !matchesTarget(line));
+  const rendered = `- [[${entry.target}]] — ${indexTitle(entry.title)}`;
+  const heading = retained.findIndex((line) => line.trim().toLowerCase() === `## ${entry.section}`.toLowerCase());
+  if (firstMatch >= 0) {
+    retained.splice(firstMatch, 0, rendered);
+  } else if (heading >= 0) {
+    retained.splice(heading + 1, 0, rendered);
+  } else {
+    if (retained.at(-1) !== "") retained.push("");
+    retained.push(`## ${entry.section}`, rendered, "");
+  }
+  let text = retained.join(newline);
+  if (suffix && !text.endsWith(newline)) text += newline;
+  text += suffix;
+  return ok({ text });
+}
+
 function extractUnmanaged(currentText: string): Result<string> {
   const startCount = currentText.split(UNMANAGED_START).length - 1;
   const endCount = currentText.split(UNMANAGED_END).length - 1;
@@ -122,7 +165,7 @@ export async function renderRootIndex(
     lines.push(`## ${section}`, "");
     const sectionEntries = entries.filter((e) => e.section === section);
     for (const e of sectionEntries) {
-      lines.push(`- [[${e.target}]] — ${e.title}`);
+      lines.push(`- [[${e.target}]] — ${indexTitle(e.title)}`);
     }
     if (sectionEntries.length > 0) lines.push("");
   }

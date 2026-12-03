@@ -99,17 +99,35 @@ export function normalizeSha256(value: string): string {
 export type CasCommitResult =
   | { ok: true; paths: string[] }
   | { ok: false; error: "FILE_CHANGED"; currentVersion: string; path: string }
-  | { ok: false; error: "USAGE"; message: string };
+  | { ok: false; error: "USAGE"; message: string }
+  | { ok: false; error: "DERIVED_WRITE_FAILED"; reason: string; message: string };
+
+/**
+ * Builds extra files derived from an already-committed CAS write. Runs inside
+ * the write mutex, so it must not call any mutex-taking helper itself.
+ */
+export type DerivedFiles = (file: TxnFile) => Promise<TxnFile[]>;
+
+/** Thrown by a `DerivedFiles` callback to keep a specific failure reason. */
+export class DerivedWriteError extends Error {
+  readonly code = "DERIVED_WRITE_FAILED";
+  constructor(readonly reason: string, message: string, readonly cause?: unknown) {
+    super(message);
+    this.name = "DerivedWriteError";
+  }
+}
 
 /**
  * CAS overwrite/create inside the write mutex. `expectedSha256` omitted/empty
  * requires the path to be absent. A hex (optionally `sha256:` prefixed) value
- * requires a matching current file.
+ * requires a matching current file. `derive` runs under the same mutex after
+ * the primary commit and its files are committed before success is reported.
  */
 export async function commitCasWrite(
   deps: TxnDeps,
   file: TxnFile,
   expectedSha256?: string,
+  derive?: DerivedFiles,
 ): Promise<CasCommitResult> {
   return withWriteMutex(async () => {
     const ver = await currentVersion({ vaultDir: deps.vaultDir, getObject: deps.getObject }, file.relPath);
@@ -132,9 +150,41 @@ export async function commitCasWrite(
         return { ok: false as const, ...fileChangedError(file.relPath, ver.sha256) };
       }
     }
-    await commitUnlocked(deps, [file]);
-    return { ok: true as const, paths: [file.relPath] };
+    if (!derive) {
+      const written = await commitUnlocked(deps, [file]);
+      return { ok: true as const, ...written };
+    }
+
+    const committed: string[] = [];
+    const deferred = { ...deps, onCommit: (paths: string[]) => committed.push(...paths) };
+    try {
+      await commitUnlocked(deferred, [file]);
+      try {
+        const derived = await derive(file);
+        if (derived.length > 0) await commitUnlocked(deferred, derived);
+        return { ok: true as const, paths: committed };
+      } catch (error: unknown) {
+        return derivedFailure(error);
+      }
+    } finally {
+      if (committed.length > 0) notifyCommit(deps, committed);
+    }
   }, deps.vaultId);
+}
+
+function derivedFailure(error: unknown): CasCommitResult {
+  const reason =
+    error instanceof DerivedWriteError
+      ? error.reason
+      : isS3Failure(error)
+        ? "S3_PUT_FAILED"
+        : "WRITE_FAILED";
+  const message = error instanceof Error ? error.message : String(error);
+  return { ok: false as const, error: "DERIVED_WRITE_FAILED" as const, reason, message };
+}
+
+function notifyCommit(deps: TxnDeps, paths: string[]): void {
+  try { deps.onCommit?.(paths); } catch { console.error("skillwiki-mcp post-commit notification failed"); }
 }
 
 async function commitUnlocked(deps: TxnDeps, files: TxnFile[]): Promise<{ paths: string[] }> {
@@ -154,7 +204,7 @@ async function commitUnlocked(deps: TxnDeps, files: TxnFile[]): Promise<{ paths:
       temps.pop();
     }
     const paths = files.map((f) => f.relPath);
-    try { deps.onCommit?.(paths); } catch { console.error("skillwiki-mcp post-commit notification failed"); }
+    notifyCommit(deps, paths);
     return { paths };
   } catch (error: unknown) {
     await Promise.all(

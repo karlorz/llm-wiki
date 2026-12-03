@@ -4,6 +4,7 @@ import { join } from "node:path";
 import yaml from "js-yaml";
 import { identityToken, RawSourceSchema } from "@skillwiki/shared";
 import { extractFrontmatter, splitFrontmatter } from "../../../cli/src/parsers/frontmatter.js";
+import { renderRootIndexEntry, type RootIndexEntry } from "../../../cli/src/utils/index-projection.js";
 import {
   canonicalEventJson,
   eventPathFor,
@@ -13,12 +14,20 @@ import {
 import { renderLogEventBody, renderLogEventMarker } from "../../../cli/src/utils/log-projection.js";
 import { operationId } from "../../../cli/src/utils/operation-id.js";
 import { scanSensitiveContent } from "../../../cli/src/utils/sensitive-content.js";
-import { validateTypedTarget } from "../../../cli/src/utils/typed-page.js";
+import { prepareTypedPage, validateTypedTarget, type PreparedTypedPage } from "../../../cli/src/utils/typed-page.js";
 import { isAllowedWritePath } from "../allowlist.js";
 import { appendAudit } from "../audit.js";
 import { ReconcileGate } from "../reconcile.js";
-import { commitCasWrite, commitWrite, sha256Bytes, S3PutError, type PutObject } from "../txn.js";
-import { type GetObject } from "../versions.js";
+import {
+  commitCasWrite,
+  commitWrite,
+  DerivedWriteError,
+  sha256Bytes,
+  S3PutError,
+  type PutObject,
+  type TxnFile,
+} from "../txn.js";
+import { currentVersion, type GetObject } from "../versions.js";
 
 const LOG_APPEND_NAMESPACE = "skillwiki-mcp-log-append-v1";
 const OPERATION_ID_RE = /^[0-9a-f]{64}$/;
@@ -133,8 +142,11 @@ function today(now?: () => Date): string {
   return (now ? now() : new Date()).toISOString().slice(0, 10);
 }
 
-function fail(error: string, message?: string): ToolFailure {
-  return message ? { ok: false, error, message } : { ok: false, error };
+function fail(error: string, message?: string, path?: string): ToolFailure {
+  const failure: ToolFailure = { ok: false, error };
+  if (message) failure.message = message;
+  if (path) failure.path = path;
+  return failure;
 }
 
 function uniqueCapturePath(vaultDir: string, date: string, kind: CaptureKind, slug: string): string {
@@ -513,6 +525,37 @@ function stampWorkitemSpecOrPlan(
   return `---\n${yaml.dump(merged, { schema: yaml.JSON_SCHEMA, noRefs: true, lineWidth: -1 }).trimEnd()}\n---\n${split.data.body}`;
 }
 
+const ROOT_INDEX_PATH = "index.md";
+
+function detailMessage(detail: unknown): string | undefined {
+  const message = (detail as { message?: unknown } | undefined)?.message;
+  return typeof message === "string" && message.trim() ? message : undefined;
+}
+
+/**
+ * Root-index projection derived from a committed typed page. Runs inside the
+ * commitCasWrite mutex, so it reads canonical text and renders without taking
+ * the write mutex again.
+ */
+async function deriveRootIndex(ctx: WriteContext, page: PreparedTypedPage): Promise<TxnFile[]> {
+  const current = await currentVersion(
+    { vaultDir: ctx.vaultDir, getObject: ctx.getObject },
+    ROOT_INDEX_PATH,
+  );
+  const currentText = current.bytes?.toString("utf8") ?? "";
+  const sections: Record<string, RootIndexEntry["section"]> = {
+    entity: "Entities", concept: "Concepts", comparison: "Comparisons", query: "Queries", meta: "Meta",
+  };
+  const rendered = renderRootIndexEntry(currentText, {
+    target: page.target.replace(/\.md$/, ""), title: page.title,
+    section: sections[page.type]!, source: "typed",
+  });
+  if (!rendered.ok) {
+    throw new DerivedWriteError(rendered.error, detailMessage(rendered.detail) ?? rendered.error);
+  }
+  return rendered.data.text === currentText ? [] : [{ relPath: ROOT_INDEX_PATH, content: rendered.data.text }];
+}
+
 async function wikiOverwrite(
   ctx: WriteContext,
   tool: "wiki_workitem_write" | "wiki_page_publish",
@@ -552,6 +595,13 @@ async function wikiOverwrite(
     return fail("SENSITIVE_CONTENT_DETECTED");
   }
 
+  let preparedPage: PreparedTypedPage | undefined;
+  if (kind === "page_publish") {
+    const prepared = prepareTypedPage(content, relPath);
+    if (!prepared.ok) return fail(prepared.error, detailMessage(prepared.detail));
+    preparedPage = prepared.data;
+  }
+
   let finalContent = content;
   if (kind === "workitem" && WORKITEM_SPEC_PLAN_RE.test(relPath)) {
     const stamped = stampWorkitemSpecOrPlan(
@@ -569,6 +619,7 @@ async function wikiOverwrite(
       { vaultDir: ctx.vaultDir, vaultId: ctx.vaultId, putObject: ctx.putObject, getObject: ctx.getObject, onCommit: ctx.onCommit },
       { relPath, content: finalContent },
       input.base_sha256,
+      preparedPage ? () => deriveRootIndex(ctx, preparedPage!) : undefined,
     );
     if (!cas.ok) {
       appendAudit(ctx.auditFile, {
@@ -577,11 +628,18 @@ async function wikiOverwrite(
         tool,
         path: relPath,
         ok: false,
-        error: cas.error,
+        error: cas.error === "DERIVED_WRITE_FAILED" ? "INDEX_PROJECTION_FAILED" : cas.error,
         ms: Date.now() - started,
       });
       if (cas.error === "FILE_CHANGED") {
         return { ok: false, error: cas.error, currentVersion: cas.currentVersion, path: cas.path };
+      }
+      if (cas.error === "DERIVED_WRITE_FAILED") {
+        return fail(
+          "INDEX_PROJECTION_FAILED",
+          `page write committed; root index projection failed (${cas.reason}); the page may already be saved - resolve any persistent index/schema error, then reread ${relPath} and retry with its current sha256 as base_sha256 to repair index.md`,
+          relPath,
+        );
       }
       return fail(cas.error, cas.message);
     }

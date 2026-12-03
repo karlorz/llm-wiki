@@ -1,8 +1,8 @@
 import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { commitWrite, normalizeSha256, writeAtomicPath } from "../src/txn.js";
-import { makeTempVault } from "./helpers.js";
+import { commitCasWrite, commitWrite, DerivedWriteError, normalizeSha256, writeAtomicPath } from "../src/txn.js";
+import { makeS3Store, makeTempVault } from "./helpers.js";
 
 describe("normalizeSha256", () => {
   it("trims, strips a sha256: prefix, and lowercases", () => {
@@ -59,6 +59,54 @@ describe("write transaction", () => {
     expect(await readFile(target, "utf8")).toBe(original);
     const leftovers = (await readdir(join(vault, "concepts"))).filter((name) => name.endsWith(".tmp"));
     expect(leftovers).toEqual([]);
+  });
+
+  it("commits derived files after the CAS write in the same transaction", async () => {
+    const vault = await makeTempVault();
+    const s3 = makeS3Store();
+    const notified: string[][] = [];
+    const res = await commitCasWrite(
+      { vaultDir: vault, putObject: s3.putObject, getObject: s3.getObject,
+        onCommit: (paths) => notified.push(paths) },
+      { relPath: "concepts/derived.md", content: "page\n" },
+      undefined,
+      async () => [{ relPath: "index.md", content: "# Derived Index\n" }],
+    );
+
+    expect(res).toEqual({ ok: true, paths: ["concepts/derived.md", "index.md"] });
+    expect(notified).toEqual([["concepts/derived.md", "index.md"]]);
+    expect(await readFile(join(vault, "concepts", "derived.md"), "utf8")).toBe("page\n");
+    expect(await readFile(join(vault, "index.md"), "utf8")).toBe("# Derived Index\n");
+    expect(s3.store.get("index.md")?.toString("utf8")).toBe("# Derived Index\n");
+  });
+
+  it("keeps the primary commit and its notification when the derived callback fails", async () => {
+    const vault = await makeTempVault();
+    const s3 = makeS3Store();
+    const notified: string[][] = [];
+    const res = await commitCasWrite(
+      {
+        vaultDir: vault,
+        putObject: s3.putObject,
+        getObject: s3.getObject,
+        onCommit: (paths) => notified.push(paths),
+      },
+      { relPath: "concepts/kept.md", content: "page\n" },
+      undefined,
+      async () => {
+        throw new DerivedWriteError("SCHEME_REJECTED", "renderer rejected the current index");
+      },
+    );
+
+    expect(res).toMatchObject({
+      ok: false,
+      error: "DERIVED_WRITE_FAILED",
+      reason: "SCHEME_REJECTED",
+    });
+    expect(notified).toEqual([["concepts/kept.md"]]);
+    expect(await readFile(join(vault, "concepts", "kept.md"), "utf8")).toBe("page\n");
+    expect(s3.store.get("concepts/kept.md")?.toString("utf8")).toBe("page\n");
+    expect(s3.store.has("index.md")).toBe(false);
   });
 
   it("serializes N parallel commits so every file lands intact", async () => {

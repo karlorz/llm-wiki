@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderRootIndex } from "../../src/utils/index-projection.js";
+import { renderRootIndex, renderRootIndexEntry } from "../../src/utils/index-projection.js";
 
 const FM = (title: string, type: string) => `---
 title: ${title}
@@ -99,5 +99,36 @@ Operator-maintained navigation note.
     ]);
     expect(projection.data.duplicates_removed).toBeGreaterThan(0);
     expect(projection.data.ghosts_removed).toContain("concepts/missing");
+  });
+});
+
+
+describe("renderRootIndexEntry", () => {
+  const entry = { section: "Concepts" as const, target: "concepts/alpha", title: "New Alpha", source: "typed" as const };
+  it("updates duplicate target entries and preserves canonical siblings and unmanaged bytes", () => {
+    const current = "# Index\n\n## Concepts\n- [[concepts/alpha]] — Old\n- [[concepts/alpha.md]] — Duplicate\n- [[concepts/remote]] — Remote only\n\n<!-- skillwiki:index-unmanaged:start -->\nKeep [[concepts/alpha]]\n<!-- skillwiki:index-unmanaged:end -->\n";
+    const result = renderRootIndexEntry(current, entry);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.text).toContain("- [[concepts/remote]] — Remote only");
+    expect(result.data.text).toContain("Keep [[concepts/alpha]]");
+    expect(result.data.text).not.toContain("Old");
+    expect(result.data.text).not.toContain("Duplicate");
+    expect(renderRootIndexEntry(result.data.text, entry)).toEqual(result);
+  });
+  it("keeps an existing unchanged entry in its original position", () => {
+    const current = "## Concepts\n- [[concepts/beta]] — Beta\n- [[concepts/alpha]] — New Alpha\n";
+    expect(renderRootIndexEntry(current, entry)).toEqual({ ok: true, data: { text: current } });
+  });
+  it("creates canonical navigation markers for an absent index", () => {
+    const result = renderRootIndexEntry("", entry);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.text).toMatch(/^# Vault Index/);
+    expect(result.data.text).toContain("<!-- skillwiki:index-unmanaged:start -->");
+  });
+  it("keeps CRLF and escapes untrusted title syntax", () => {
+    const result = renderRootIndexEntry("## Concepts\r\n", { ...entry, title: "a\nb <tag> [x] &" });
+    expect(result).toEqual({ ok: true, data: { text: "## Concepts\r\n- [[concepts/alpha]] — a b &lt;tag&gt; &#91;x&#93; &amp;\r\n" } });
   });
 });

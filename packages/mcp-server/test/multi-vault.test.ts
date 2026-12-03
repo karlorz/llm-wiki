@@ -77,7 +77,7 @@ created: 2026-09-18
 updated: 2026-09-18
 type: concept
 tags: []
-sources: []
+sources: [raw/transcripts/seed.md]
 ---
 central body
 `;
@@ -87,7 +87,7 @@ created: 2026-09-18
 updated: 2026-09-18
 type: concept
 tags: []
-sources: []
+sources: [raw/transcripts/seed.md]
 ---
 wiki-fin body
 `;
@@ -236,7 +236,7 @@ describe("multi-vault HTTP MCP slices 1-5", () => {
         },
         wiki_page_publish: {
           path: "concepts/omit-page.md",
-          content: "---\ntitle: omit\ncreated: 2026-09-18\nupdated: 2026-09-18\ntype: concept\ntags: []\nsources: []\n---\nbody\n",
+          content: "---\ntitle: omit\ncreated: 2026-09-18\nupdated: 2026-09-18\ntype: concept\ntags: []\nsources: [raw/transcripts/seed.md]\n---\nbody\n",
         },
       };
       expect(TOOLS).toHaveLength(18);
@@ -261,6 +261,8 @@ describe("multi-vault HTTP MCP slices 1-5", () => {
       }
       expect(ctx.extraS3.store.has("concepts/omit-page.md")).toBe(false);
       expect(ctx.centralS3.store.has("concepts/omit-page.md")).toBe(true);
+      expect(ctx.centralS3.store.get("index.md")?.toString("utf8")).toContain("[[concepts/omit-page]]");
+      expect(ctx.extraS3.store.has("index.md")).toBe(false);
     } finally {
       await ctx.close();
     }
@@ -352,7 +354,7 @@ created: 2026-09-18
 updated: 2026-09-18
 type: concept
 tags: []
-sources: []
+sources: [raw/transcripts/seed.md]
 ---
 wiki-fin updated
 `,
@@ -365,6 +367,8 @@ wiki-fin updated
       const centralAfter = await readFile(join(ctx.central, "concepts", "shared.md"), "utf8");
       expect(centralAfter).toContain("central body");
       expect(await readFile(join(ctx.extra, "concepts", "shared.md"), "utf8")).toContain("wiki-fin updated");
+      expect(ctx.extraS3.store.get("index.md")?.toString("utf8")).toContain("[[concepts/shared]]");
+      expect(ctx.centralS3.store.has("index.md")).toBe(false);
 
       const capture = structured(
         (
@@ -422,7 +426,7 @@ wiki-fin updated
         (await callTool(ctx.port, ctx.token, "wiki_page_publish", {
           vault: "wiki-fin",
           path: "concepts/shared.md",
-          content: "# Stale overwrite\n",
+          content: String(extraRead.markdown).replace("wiki-fin body", "stale overwrite"),
           base_sha256: "0".repeat(64),
         })).body,
       );
